@@ -777,7 +777,8 @@ class Q_WebServer_Compat
 		if ($code !== null) {
 			Q_Response::code($code);
 		}
-		return Q_Response::code() ?: 200;
+		// Q_Response::code() is setter-only, so read the status from the server
+		return Q_WebServer::responseCode() ?: 200;
 	}
 
 	/**

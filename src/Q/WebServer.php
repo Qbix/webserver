@@ -1752,7 +1752,9 @@ class Q_WebServer
 		if (strpos($path, '/Q/plugins/') === 0) {
 			$relPath = substr($path, 11); // strip /Q/plugins/
 			$bundledFile = __DIR__ . DS . 'plugins' . DS . str_replace('/', DS, $relPath);
-			if (file_exists($bundledFile) && is_file($bundledFile)) {
+			$appOwnFile = self::$rootDir . 'Q' . DS . 'plugins' . DS . str_replace('/', DS, $relPath);
+			if (file_exists($bundledFile) && is_file($bundledFile)
+			&& !file_exists($appOwnFile)) { // an app's own plugin web files take priority
 				$ext = strtolower(pathinfo($bundledFile, PATHINFO_EXTENSION));
 				$mimeMap = array(
 					'js' => 'application/javascript', 'json' => 'application/json',
