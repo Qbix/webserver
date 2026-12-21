@@ -1,3 +1,41 @@
+# Qbix Server 2.6.0 — Security and reliability backports
+
+This minor release fixes shared server bugs without importing SafeServer-only
+features. The version follows the upstream v2.5.0 tag (the previous runtime
+version string was stale).
+
+### Security and reliability fixes
+
+- Use one bounded HTTP request-framing parser for socket readiness, parsing,
+  pipelining and mesh dispatch. Handle bodies independently of the HTTP method,
+  preserve valid chunked transfers, reject ambiguous or malformed framing, and
+  enforce request size limits.
+- Serve a minimal setup/login page until the owner authenticates. Move password
+  and session state into a private locked file, migrate existing credentials,
+  store session digests, persist login throttling and revoke sessions on logout
+  or password change (other sessions). Browser credentials use HttpOnly same-origin cookies.
+- Authenticate dashboard, statistics, metrics, PHP information and cluster
+  diagnostics. Keep public health checks lightweight. Monitor with a bearer
+  header rather than a URL token; restrict dashboard WebSocket subscriptions.
+- Validate proxy IP/CIDR and origin handling, WebSocket handshakes and client
+  frames; bound WebSocket connections, frame rates and idle time.
+- Keep opt-in application file browsing inside the selected application,
+  including symlink and sibling-directory boundary checks.
+- Sanitize response headers, preserve repeated cookies, correct HEAD handling
+  for worker responses, correct worker SERVER_PORT, REMOTE_ADDR and HTTPS metadata, and remove PHP stream-wrapper context deprecations.
+- Stop shipping generated mesh identity material; ignore generated runtime
+  data. Rotate any previously distributed key that was deployed.
+- Rebuild the PHP PHAR from the updated sources, including the license and
+  release notes.
+
+### Upgrade notes
+
+Review [the upgrade guide](docs/security-upgrade.md) for session migration,
+reverse-proxy configuration, HTTPS, monitoring credentials and WebSocket
+compatibility. Existing application features and the MIT license are retained.
+
+---
+
 # Qbix Server 2.4.0
 
 Agent discovery is now complete. The server publishes four machine-readable documents at well-known paths — generated per-request from what the server and app actually have, so they stay correct without anyone editing them. `/.well-known/ai-catalog.json` (AI Catalog spec) links to the OpenAPI description and, when an MCP endpoint is present, to the server card. `/.well-known/api-catalog` (RFC 9727 Linkset) links to the OpenAPI description, the llms.txt guide and the health endpoint. `/mcp/server-card` and `/.well-known/mcp/server-card` carry the MCP Server Card (SEP-2127) — transport URL, auth requirements, and supported protocol versions. `/llms.txt` (also at `/llm.txt` and both under `/.well-known/`) follows the llmstxt.org shape: a heading, a one-line abstract, then sections with links and notes, covering discovery, credentials, panel roles, file tiers, version control in branches, and the merge workflow. An `llms.txt` the app ships itself takes precedence.

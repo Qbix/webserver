@@ -118,6 +118,11 @@ class Q_WebServer_Pool
 	 */
 	static function encodeRequest($parsed, $scriptPath)
 	{
+		$origin=Q_WebServer_Proxy::requestOrigin($parsed);
+		$scheme=$parsed['_scheme'] ?? 'http';
+		$port=$origin ? parse_url($origin, PHP_URL_PORT) : null;
+		$host=$origin ? parse_url($origin, PHP_URL_HOST) : 'localhost';
+
 		$msg = json_encode(array(
 			'method'         => $parsed['method'],
 			'uri'            => $parsed['uri'],
@@ -129,8 +134,12 @@ class Q_WebServer_Pool
 			'scriptFilename' => $scriptPath,
 			'scriptName'     => self::scriptName($scriptPath),
 			'documentRoot'   => rtrim(Q_WebServer::$rootDir ?? '', '/\\'),
-			'serverPort'     => (string)($_SERVER['SERVER_PORT'] ?? '8080'),
-			'remoteAddr'     => '127.0.0.1'
+			'serverName'     => $host,
+			'serverPort'     => (string)($port ?? ($scheme==='https'?443:80)),
+			'remoteAddr'     => $parsed['_remoteAddr'] ?? '127.0.0.1',
+			'remotePort'     => $parsed['_remotePort'] ?? 0,
+			'httpVersion'    => $parsed['httpVersion'] ?? '1.1',
+			'https'          => $scheme==='https'
 		));
 		return pack('N', strlen($msg)) . $msg;
 	}
@@ -570,12 +579,13 @@ class Q_WebServer_Pool
 			chdir($scriptDir);
 		}
 
-		$_SERVER['SERVER_NAME'] = $req['headers']['host'] ?? 'localhost';
+		$_SERVER['SERVER_NAME'] = $req['serverName'] ?? 'localhost';
 		$_SERVER['SERVER_PORT'] = $req['serverPort'] ?? '8080';
 		$_SERVER['REMOTE_ADDR'] = $req['remoteAddr'] ?? '127.0.0.1';
+		$_SERVER['REMOTE_PORT'] = $req['remotePort'] ?? 0;
 		$_SERVER['SERVER_SOFTWARE'] = 'QbixServer/' . (defined('QBIX_SERVER_VERSION') ? QBIX_SERVER_VERSION : '1.0');
 		$_SERVER['GATEWAY_INTERFACE'] = 'CGI/1.1';
-		$_SERVER['SERVER_PROTOCOL'] = 'HTTP/1.1';
+		$_SERVER['SERVER_PROTOCOL'] = 'HTTP/' . ($req['httpVersion'] ?? '1.1');
 
 		foreach ($req['headers'] as $k => $v) {
 			$_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $k))] = $v;
@@ -586,8 +596,7 @@ class Q_WebServer_Pool
 			$_SERVER['CONTENT_LENGTH'] = $req['headers']['content-length'];
 
 		// REQUEST_SCHEME / HTTPS from proxy headers or direct
-		$proto = $req['headers']['x-forwarded-proto'] ?? '';
-		if (strtolower($proto) === 'https' || ($req['https'] ?? false)) {
+		if ($req['https'] ?? false) {
 			$_SERVER['HTTPS'] = 'on';
 			$_SERVER['REQUEST_SCHEME'] = 'https';
 		} else {
@@ -1299,6 +1308,7 @@ class Q_WebServer_Pool
  */
 class Q_WebServer_PhpInputStream
 {
+	public $context; // Assigned by PHP when opening a stream wrapper.
 	protected $data = '';
 	protected $pos = 0;
 	protected $path = '';

@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/PanelAuth.php';
 /**
  * @module Q
  */
@@ -27,75 +28,87 @@ class Q_WebServer_Panel
 	/**
 	 * Handle panel requests with authentication.
 	 * First visitor sets a password. All subsequent requests require it.
-	 * Password stored in APP_DIR/local/panel.json (gitignored).
+	 * Password and sessions stored in private local/panel-auth.json.
 	 * @method handle
 	 * @static
 	 * @param {resource} $client
 	 * @param {array} $parsed
 	 * @return {boolean} true if handled
 	 */
-	static function handle($client, $parsed)
-	{
-		$path = $parsed['path'];
+    static function handle($client,$parsed)
+    {
+        $path=$parsed['path'];
+        if (!in_array($path,array('/Q/panel','/Q/panel/'),true) && strpos($path,'/Q/api/')!==0) return false;
+        if (!Q_Config::get('Q','panel','remote',false) && !in_array($parsed['clientIp']??$parsed['_remoteAddr']??'',array('127.0.0.1','::1'),true)) {
+            Q_WebServer::sendResponse($client,403,'Panel is restricted to localhost','text/plain');
+            return true;
+        }
+        try {
+            if ($path==='/Q/panel' || $path==='/Q/panel/') {
+                $html=Q_WebServer_PanelAuth::valid(Q_WebServer_PanelAuth::token($parsed,true))
+                    ? self::renderPanel($parsed) : self::renderLoginPage(!self::hasPassword());
+                Q_WebServer::sendResponse($client,200,$html,'text/html; charset=utf-8',array(
+                    'Cache-Control'=>'no-store','Content-Security-Policy'=>"frame-ancestors 'none'; base-uri 'self'; object-src 'none'",'X-Frame-Options'=>'DENY'));
+                return true;
+            }
+            $route=substr($path,7);
+            if ($route==='i18n') { self::sendApiResult($client,self::apiI18n($parsed)); return true; }
+            $method=strtoupper($parsed['method']??'GET');
+            // Only known non-mutating routes may be called via GET or HEAD.
+            $read=array('apps','apps/icon','apps/logs','apps/files','scripts','plugins','servers','system','domains','domains/provision-status','domains/hosts','autohost','watchdog','attestation','attestation/verify','trust','metrics','metrics/history','metrics/summary','metrics/flow','metrics/pages','metrics/pageflow','workers','workers/detail','logs','logs/managed','cron','frameworks','frameworks/packages','frameworks/pkg-download','qbix/plugins','qbix/plugins/schema','mobile/toolchains','mobile/builds','transport/peers','transport/status');
+            if ($method!=='POST' && !(in_array($method,array('GET','HEAD'),true)&&in_array($route,$read,true))) {
+                self::sendApiResult($client,array('status'=>405,'error'=>'Use POST for this action'));return true;
+            }
+            if ($method==='POST') {
+                $browser=Q_WebServer_PanelAuth::browser($parsed);
+                if ($browser && !Q_WebServer_PanelAuth::transportAllowed($parsed)) {
+                    self::sendApiResult($client,array('status'=>403,'error'=>'Browser panel sessions require HTTPS (or loopback HTTP)'));return true;
+                }
+                // Cookies are ambient credentials, so browser writes must carry the actual same origin.
+                if ($browser && !Q_WebServer_PanelAuth::sameOrigin($parsed)) {
+                    self::sendApiResult($client,array('status'=>403,'error'=>'Control request origin rejected'));return true;
+                }
+                $type=strtolower(trim(explode(';',$parsed['headers']['content-type']??'')[0]));
+                if ($type!=='application/json') {
+                    self::sendApiResult($client,array('status'=>415,'error'=>'JSON requests require application/json'));return true;
+                }
+            }
+            if (in_array($route,array('auth/setup','auth/login'),true)) {
+                self::sendApiResult($client,Q_WebServer_PanelAuth::login($route,$parsed));return true;
+            }
+            $auth=self::checkAuth($parsed);
+            if (!$auth['ok']) { self::sendApiResult($client,$auth+array('status'=>401));return true; }
+            $result=self::handleApi($path,$parsed);
+            if (!empty($result['_raw'])) Q_WebServer::sendResponse($client,200,$result['body'],$result['contentType'],array('Cache-Control'=>'no-store'));
+            else self::sendApiResult($client,$result);
+        } catch (Throwable $e) {
+            error_log('[panel] Request failed: '.get_class($e));
+            self::sendApiResult($client,array('status'=>500,'error'=>'Panel state or request unavailable; check server logs'));
+        }
+        return true;
+    }
 
-		// SECURITY: Panel is restricted to localhost by default.
-		// Set Q.panel.remote = true in config to allow remote access.
-		if (strpos($path, '/Q/panel') === 0 || strpos($path, '/Q/api/') === 0) {
-			$allowRemote = Q_Config::get('Q', 'panel', 'remote', false);
-			if (!$allowRemote) {
-				$ip = $parsed['clientIp'] ?? $parsed['_remoteAddr'] ?? '';
-				if ($ip !== '127.0.0.1' && $ip !== '::1' && $ip !== '') {
-					Q_WebServer::sendResponse($client, 403,
-						'Panel is restricted to localhost. Set Q.panel.remote = true in config to allow remote access.',
-						'text/plain');
-					return true;
-				}
-			}
-		}
+    private static function sendApiResult($client,$result)
+    {
+        $headers=array('Cache-Control'=>'no-store','X-Content-Type-Options'=>'nosniff');
+        if (isset($result['_cookie'])) {$headers['Set-Cookie']=$result['_cookie'];unset($result['_cookie']);}
+        Q_WebServer::sendResponse($client,self::httpStatus($result),json_encode($result,JSON_INVALID_UTF8_SUBSTITUTE),'application/json',$headers);
+    }
 
-		if ($path === '/Q/panel' || $path === '/Q/panel/') {
-			Q_WebServer::sendResponse($client, 200,
-				self::renderPanel($parsed), 'text/html; charset=utf-8');
-			return true;
-		}
-
-		// API endpoints — require authentication
-		if (strpos($path, '/Q/api/') === 0) {
-			// Password setup endpoint — no auth needed
-			$route = substr($path, 7);
-			if ($route === 'i18n') {
-				Q_WebServer::sendResponse($client, 200, json_encode(self::apiI18n($parsed)), 'application/json');
-				return true;
-			}
-			if ($route === 'auth/setup' || $route === 'auth/login') {
-				$result = self::handleAuthApi($route, $parsed);
-				Q_WebServer::sendResponse($client, self::httpStatus($result),
-					json_encode($result), 'application/json');
-				return true;
-			}
-
-			// All other API calls require a valid session token
-			$authResult = self::checkAuth($parsed);
-			if (!$authResult['ok']) {
-				Q_WebServer::sendResponse($client, 401,
-					json_encode($authResult), 'application/json');
-				return true;
-			}
-
-			$result = self::handleApi($path, $parsed);
-			if (!empty($result['_raw'])) {
-				Q_WebServer::sendResponse($client, 200,
-					$result['body'], $result['contentType'],
-					array('Cache-Control' => 'public, max-age=3600'));
-			} else {
-				Q_WebServer::sendResponse($client, self::httpStatus($result),
-					json_encode($result), 'application/json');
-			}
-			return true;
-		}
-
-		return false;
-	}
+    private static function renderLoginPage($setup)
+    {
+        $label=$setup?'Set Panel Password':'Panel Login';
+        $confirm=$setup?'<label>Confirm password<input id="auth-pw2" type="password" autocomplete="new-password" required></label>':'';
+        $route=$setup?'setup':'login';
+        return <<<HTML
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Qbix Control Panel</title>
+<style>body{font:16px system-ui;color:#e8eaf3;background:#0f1117;margin:0;display:grid;place-items:center;min-height:100vh}main{width:min(360px,calc(100% - 48px));padding:24px;box-sizing:border-box;border:1px solid #363a4b;border-radius:12px;background:#1a1d27}h1{font-size:22px}label{display:block;margin:14px 0}input,button{box-sizing:border-box;width:100%;padding:12px;border:1px solid #363a4b;border-radius:6px;background:#0f1117;color:inherit;font:inherit;margin-top:6px}button{background:#6877d9;cursor:pointer}#auth-error{color:#ff9595}</style></head>
+<body><main><h1>{$label}</h1><form id="auth"><label>Password<input id="auth-pw" type="password" required autocomplete="current-password"></label>{$confirm}<button id="pw-btn">{$label}</button><p id="auth-error" role="alert"></p></form></main>
+<script>try{sessionStorage.removeItem('Q_panel_token')}catch(e){}
+document.getElementById('auth').addEventListener('submit',async function(e){e.preventDefault();var pw=document.getElementById('auth-pw').value,c=document.getElementById('auth-pw2'),err=document.getElementById('auth-error');if(c&&c.value!==pw){err.textContent='Passwords do not match';return;}try{var r=await fetch('/Q/api/auth/{$route}',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});var d=await r.json();if(!r.ok||!d.ok){err.textContent=d.error||'Sign in failed';return;}var next=new URLSearchParams(location.search).get('next');location.replace(next==='/Q/dashboard'?next:'/Q/panel');}catch(e){err.textContent='Connection failed';}});
+</script></body></html>
+HTML;
+    }
 
 	/**
 	 * HTTP status for an API result. Results use a numeric 'status' to set the
@@ -220,6 +233,7 @@ class Q_WebServer_Panel
 	 */
 	static function panelConfigPath()
 	{
+		if (defined('QBIX_DATA_DIR')) return qbix_data_path('local/panel.json');
 		return defined('APP_DIR')
 			? APP_DIR . '/local/panel.json'
 			: qbix_data_path('local/panel.json');
@@ -228,159 +242,19 @@ class Q_WebServer_Panel
 	/**
 	 * Handle auth API endpoints
 	 */
-	private static function handleAuthApi($route, $parsed)
-	{
-		$configPath = self::panelConfigPath();
-		$config = file_exists($configPath)
-			? json_decode(file_get_contents($configPath), true)
-			: array();
+    private static function checkAuth($parsed)
+    {
+        if (self::validateToken(Q_WebServer_PanelAuth::token($parsed))) return array('ok'=>true);
+        return array('ok'=>false,'needsSetup'=>!self::hasPassword(),'error'=>'Authentication required');
+    }
 
-		$body = !empty($parsed['body'])
-			? json_decode($parsed['body'], true)
-			: array();
+    static function validateToken($token) { return Q_WebServer_PanelAuth::valid($token); }
 
-		if ($route === 'auth/setup') {
-			// First-time setup: set password
-			if (!empty($config['passwordHash'])) {
-				return array('error' => 'Password already set. Use auth/login.',
-					'needsSetup' => false);
-			}
-			$password = $body['password'] ?? '';
-			if (strlen($password) < 6) {
-				return array('error' => 'Password must be at least 6 characters');
-			}
-			$config['passwordHash'] = password_hash($password, PASSWORD_DEFAULT);
-			$token = bin2hex(random_bytes(32));
-			$config['sessions'][$token] = time() + 86400 * 7; // 7 day expiry
-			$dir = dirname($configPath);
-			if (!is_dir($dir)) @mkdir($dir, 0700, true);
-			if (!is_dir(dirname($configPath))) @mkdir(dirname($configPath), 0700, true);
-			$written = @file_put_contents($configPath, json_encode($config, JSON_PRETTY_PRINT));
-			if ($written === false) {
-				return array('error' => 'Failed to write config to ' . $configPath);
-			}
-			@chmod($configPath, 0600);
-			clearstatcache(true, $configPath);
-			return array('ok' => true, 'token' => $token);
-		}
-
-		if ($route === 'auth/login') {
-			if (empty($config['passwordHash'])) {
-				return array('needsSetup' => true);
-			}
-			// SECURITY: brute force protection — block IP after 5 failed attempts
-			$ip = $parsed['clientIp'] ?? $parsed['_remoteAddr'] ?? '0.0.0.0';
-			$now = time();
-			if (!isset(self::$loginAttempts[$ip])) {
-				self::$loginAttempts[$ip] = array();
-			}
-			// Clean old attempts (older than 5 minutes)
-			self::$loginAttempts[$ip] = array_filter(
-				self::$loginAttempts[$ip],
-				function ($t) use ($now) { return $t > $now - 300; }
-			);
-			if (count(self::$loginAttempts[$ip]) >= 5) {
-				return array('error' => 'Too many attempts, try again later', 'status' => 429);
-			}
-			$password = $body['password'] ?? '';
-			if (!password_verify($password, $config['passwordHash'])) {
-				self::$loginAttempts[$ip][] = $now;
-				return array('error' => 'Wrong password', 'status' => 401);
-			}
-			// Success — clear attempts
-			unset(self::$loginAttempts[$ip]);
-			// Issue session token
-			$token = bin2hex(random_bytes(32));
-			if (!isset($config['sessions'])) $config['sessions'] = array();
-			// Clean expired sessions
-			$now = time();
-			foreach ($config['sessions'] as $t => $exp) {
-				if ($exp < $now) unset($config['sessions'][$t]);
-			}
-			$config['sessions'][$token] = $now + 86400 * 7;
-			if (!is_dir(dirname($configPath))) @mkdir(dirname($configPath), 0700, true);
-			file_put_contents($configPath, json_encode($config, JSON_PRETTY_PRINT));
-			return array('ok' => true, 'token' => $token);
-		}
-
-		return array('error' => 'Unknown auth endpoint');
-	}
-
-	/**
-	 * Check if the request has a valid auth token
-	 */
-	private static function checkAuth($parsed)
-	{
-		$configPath = self::panelConfigPath();
-		clearstatcache(true, $configPath);
-		if (!file_exists($configPath)) {
-			return array('ok' => false, 'needsSetup' => true,
-				'error' => 'No password set. Call auth/setup first.');
-		}
-		$config = json_decode(file_get_contents($configPath), true);
-		if (empty($config['passwordHash'])) {
-			return array('ok' => false, 'needsSetup' => true,
-				'error' => 'No password set. Call auth/setup first.');
-		}
-
-		// Check Authorization: Bearer <token> header
-		$authHeader = $parsed['headers']['authorization'] ?? '';
-		$token = '';
-		if (strpos($authHeader, 'Bearer ') === 0) {
-			$token = substr($authHeader, 7);
-		}
-		// Also check X-Panel-Token header
-		if (empty($token)) {
-			$token = $parsed['headers']['x-panel-token'] ?? '';
-		}
-		// Also check cookie
-		if (empty($token)) {
-			$token = $parsed['cookies']['Q_panel_token'] ?? '';
-		}
-
-		if (empty($token)) {
-			return array('ok' => false, 'error' => 'No auth token provided');
-		}
-
-		$sessions = $config['sessions'] ?? array();
-		$expiry = $sessions[$token] ?? 0;
-		if ($expiry < time()) {
-			return array('ok' => false, 'error' => 'Token expired or invalid');
-		}
-
-		return array('ok' => true);
-	}
-
-	/**
-	 * Validate a session token (for WebSocket auth, etc.)
-	 * @method validateToken
-	 * @static
-	 * @param {string} $token
-	 * @return {boolean}
-	 */
-	static function validateToken($token)
-	{
-		if (empty($token)) return false;
-		$configPath = self::panelConfigPath();
-		if (!file_exists($configPath)) return false;
-		$config = json_decode(file_get_contents($configPath), true);
-		$sessions = $config['sessions'] ?? array();
-		return isset($sessions[$token]) && $sessions[$token] > time();
-	}
-
-	/**
-	 * Check whether a panel password has been set
-	 * @method hasPassword
-	 * @static
-	 * @return {boolean}
-	 */
-	static function hasPassword()
-	{
-		$configPath = self::panelConfigPath();
-		if (!file_exists($configPath)) return false;
-		$config = json_decode(file_get_contents($configPath), true);
-		return !empty($config['passwordHash']);
-	}
+    static function hasPassword()
+    {
+        try {return !empty(Q_WebServer_PanelAuth::read()['passwordHash']);}
+        catch (Throwable $e) {return true;} // inaccessible/corrupt state is never first-run setup
+    }
 
 	static function handleApi($path, $parsed)
 	{
@@ -593,66 +467,8 @@ class Q_WebServer_Panel
 		}
 	}
 
-	private static function apiChangePassword($parsed)
-	{
-		$body = !empty($parsed['body'])
-			? json_decode($parsed['body'], true) : array();
-		$configPath = self::panelConfigPath();
-		$config = json_decode(file_get_contents($configPath), true);
-		if (!is_array($config) || !isset($config['passwordHash'])) {
-			return array('error' => 'Panel config file is missing or corrupted');
-		}
-
-		$oldPw = $body['oldPassword'] ?? '';
-		$newPw = $body['newPassword'] ?? '';
-
-		if (!password_verify($oldPw, $config['passwordHash'])) {
-			return array('error' => 'Current password is wrong');
-		}
-		if (strlen($newPw) < 6) {
-			return array('error' => 'New password must be at least 6 characters');
-		}
-
-		$config['passwordHash'] = password_hash($newPw, PASSWORD_DEFAULT);
-		// Invalidate all other sessions — find current token from all sources (matching checkAuth)
-		$currentToken = '';
-		$authH = $parsed['headers']['authorization'] ?? '';
-		if (strpos($authH, 'Bearer ') === 0) {
-			$currentToken = substr($authH, 7);
-		}
-		if (empty($currentToken)) {
-			$currentToken = $parsed['headers']['x-panel-token']
-				?? $parsed['cookies']['Q_panel_token'] ?? '';
-		}
-		$config['sessions'] = array();
-		if ($currentToken) {
-			$config['sessions'][$currentToken] = time() + 86400 * 7;
-		}
-			if (!is_dir(dirname($configPath))) @mkdir(dirname($configPath), 0700, true);
-		file_put_contents($configPath, json_encode($config, JSON_PRETTY_PRINT));
-		return array('ok' => true);
-	}
-
-	private static function apiLogout($parsed)
-	{
-		$configPath = self::panelConfigPath();
-		$config = json_decode(file_get_contents($configPath), true);
-		$token = '';
-		$authH = $parsed['headers']['authorization'] ?? '';
-		if (strpos($authH, 'Bearer ') === 0) {
-			$token = substr($authH, 7);
-		}
-		if (empty($token)) {
-			$token = $parsed['headers']['x-panel-token']
-				?? $parsed['cookies']['Q_panel_token'] ?? '';
-		}
-		if ($token && isset($config['sessions'][$token])) {
-			unset($config['sessions'][$token]);
-			if (!is_dir(dirname($configPath))) @mkdir(dirname($configPath), 0700, true);
-			file_put_contents($configPath, json_encode($config, JSON_PRETTY_PRINT));
-		}
-		return array('ok' => true);
-	}
+    private static function apiChangePassword($parsed) {return Q_WebServer_PanelAuth::passwordOrLogout($parsed,false);}
+    private static function apiLogout($parsed) {return Q_WebServer_PanelAuth::passwordOrLogout($parsed,true);}
 
 	// ── Apps API ─────────────────────────────────────────
 
@@ -948,8 +764,9 @@ class Q_WebServer_Panel
 		$query = $parsed['query'] ?? '';
 		if (is_string($query)) parse_str($query, $params);
 		else $params = $query;
-		$appDirName = basename($params['app'] ?? '');
+		$appDirName = $params['app'] ?? '';
 		$subPath = $params['path'] ?? '';
+        if (!is_string($appDirName)||($appDirName===''||$appDirName==='.'||$appDirName==='..'||strpbrk($appDirName, '/\\')!==false||preg_match('/[\x00-\x1f\x7f]/',$appDirName))||!is_string($subPath)) return array('status'=>400,'error'=>'Invalid path');
 
 		if (!$appDirName) return array('status' => 400, 'error' => 'app parameter required');
 
@@ -961,7 +778,8 @@ class Q_WebServer_Panel
 
 		$appsDir = self::appsDir();
 		$appDir = $appsDir . DS . $appDirName;
-		if (!is_dir($appDir)) return array('status' => 404, 'error' => 'App not found');
+        $base=realpath($appsDir ?: ''); $appReal=realpath($appDir);
+        if (!$base||!$appReal||$appReal!==$base.DS.$appDirName||is_link($appDir)||!is_dir($appReal)) return array('status'=>404,'error'=>'App not found');
 
 		// Security: prevent path traversal
 		$subPath = str_replace('\\', '/', $subPath);
@@ -971,7 +789,7 @@ class Q_WebServer_Panel
 
 		$target = $subPath ? $appDir . DS . str_replace('/', DS, $subPath) : $appDir;
 		$realTarget = realpath($target);
-		if (!$realTarget || strpos($realTarget, realpath($appDir)) !== 0) {
+		if (!$realTarget || ($realTarget!==$appReal && strpos($realTarget,$appReal.DS)!==0)) {
 			return array('status' => 400, 'error' => 'Invalid path');
 		}
 
@@ -1005,8 +823,10 @@ class Q_WebServer_Panel
 
 		$items = array();
 		foreach (scandir($realTarget) as $f) {
-			if ($f === '.') continue;
+			if ($f === '.' || $f === '..') continue;
 			$full = $realTarget . DS . $f;
+            $resolved=realpath($full);
+            if (!$resolved || ($resolved!==$appReal && strpos($resolved,$appReal.DS)!==0)) continue;
 			$isDir = is_dir($full);
 			$items[] = array(
 				'name' => $f,
@@ -5475,22 +5295,7 @@ textarea{max-height:50vh;min-height:3.4em}
 const API = '/Q/api';
 let hasNode = false;
 let hasComposer = false;
-let authToken = null;
-
-// ── Auth ─────────────────────────────────────────────
-
-function getToken() {
-  if (authToken) return authToken;
-  try { authToken = sessionStorage.getItem('Q_panel_token'); } catch(e) {}
-  return authToken;
-}
-function setToken(t) {
-  authToken = t;
-  try { sessionStorage.setItem('Q_panel_token', t); } catch(e) {}
-  // Also set as cookie for WebSocket auth
-  document.cookie = 'Q_panel_token=' + t + '; path=/; SameSite=Strict';
-}
-
+try { sessionStorage.removeItem('Q_panel_token'); } catch(e) {}
 // ── Internationalization & button tooltips ──────────────────────────
 // t('text', {n: 3}) translates; the DOM translator below also translates all rendered text,
 // title / placeholder / aria-label attributes, so markup and strings need no per-call wrapping.
@@ -5770,8 +5575,6 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
 
 async function api(path, body) {
   var headers = {};
-  var t = getToken();
-  if (t) headers['X-Panel-Token'] = t;
   var opts;
   if (body) {
     headers['Content-Type'] = 'application/json';
@@ -5785,113 +5588,14 @@ async function api(path, body) {
     throw new Error('Server returned non-JSON response (HTTP ' + r.status + ')');
   }
   if (data.error && (data.needsSetup || r.status === 401)) {
-    showAuthScreen(data.needsSetup);
+    location.replace('/Q/panel');
     throw new Error('auth');
   }
   return data;
 }
 
-function showAuthScreen(isSetup) {
-  var main = document.getElementById('main-content');
-  if (!main) {
-    // Wrap everything after tabs in a container
-    var tabs = document.querySelector('.tabs');
-    var els = [];
-    var sib = tabs.nextElementSibling;
-    while (sib) { els.push(sib); sib = sib.nextElementSibling; }
-    main = document.createElement('div');
-    main.id = 'main-content';
-    els.forEach(function(el) { main.appendChild(el); });
-    tabs.parentNode.insertBefore(main, tabs.nextSibling);
-  }
-  main.style.display = 'none';
-  document.querySelector('.tabs').style.display = 'none';
-
-  var existing = document.getElementById('auth-screen');
-  if (existing) existing.remove();
-
-  var screen = document.createElement('div');
-  screen.id = 'auth-screen';
-  screen.className = 'content';
-  screen.style.maxWidth = '380px';
-  screen.style.margin = '40px auto';
-  screen.innerHTML = '<div class="card">'
-    + '<h3 style="margin-bottom:12px">' + (isSetup ? 'Set Panel Password' : 'Panel Login') + '</h3>'
-    + (isSetup ? '<p style="font-size:13px;color:var(--dim);margin-bottom:16px">You\'re the first person to access this panel. Set a password to secure it.</p>' : '')
-    + '<div class="form-row"><label>Password</label><input type="password" id="auth-pw" placeholder="' + (isSetup ? 'Choose a password (6+ chars)' : 'Enter password') + '"></div>'
-    + (isSetup ? '<div class="form-row"><label>Confirm</label><input type="password" id="auth-pw2" placeholder="Confirm password"></div>' : '')
-    + '<button class="btn btn-primary" onclick="doAuth(' + (isSetup ? 'true' : 'false') + ')" style="width:100%">' + (isSetup ? 'Set Password' : 'Login') + '</button>'
-    + '<div id="auth-error" style="color:var(--red);font-size:13px;margin-top:8px;display:none"></div>'
-    + '</div>';
-  document.body.insertBefore(screen, document.querySelector('.tabs').nextSibling);
-
-  // Enter key
-  screen.addEventListener('keydown', function(e) {
-    if (e.key === 'Enter') doAuth(isSetup);
-  });
-  document.getElementById('auth-pw').focus();
-}
-
-async function doAuth(isSetup) {
-  var pw = document.getElementById('auth-pw').value;
-  var errEl = document.getElementById('auth-error');
-  errEl.style.display = 'none';
-
-  if (isSetup) {
-    var pw2 = document.getElementById('auth-pw2').value;
-    if (pw !== pw2) { errEl.textContent = 'Passwords don\'t match'; errEl.style.display = 'block'; return; }
-    if (pw.length < 6) { errEl.textContent = 'Must be at least 6 characters'; errEl.style.display = 'block'; return; }
-  }
-
-  var endpoint = isSetup ? 'auth/setup' : 'auth/login';
-  var r = await fetch(API + '/' + endpoint, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({password: pw})
-  });
-  var data = await r.json();
-  if (data.error) {
-    errEl.textContent = data.error;
-    errEl.style.display = 'block';
-    return;
-  }
-  if (data.token) {
-    setToken(data.token);
-    // If we were redirected here from another page, go back
-    var next = new URLSearchParams(window.location.search).get('next');
-    if (next) { window.location.href = next; return; }
-    document.getElementById('auth-screen').remove();
-    document.querySelector('.tabs').style.display = '';
-    document.getElementById('main-content').style.display = '';
-    initPanel();
-  }
-}
-
 async function checkAuthAndInit() {
-  try {
-    // Quick auth check — system endpoint requires auth
-    var r = await fetch(API + '/auth/login', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({})
-    });
-    var data = await r.json();
-    if (data.needsSetup) {
-      showAuthScreen(true);
-      return;
-    }
-    // Has password — check if we have a valid token
-    var t = getToken();
-    if (!t) {
-      showAuthScreen(false);
-      return;
-    }
-    // Validate token by calling a real endpoint
-    try { await api('system'); initPanel(); }
-    catch (e) { /* showAuthScreen already called by api() */ }
-  } catch (e) {
-    showAuthScreen(false);
-  }
+  try {await api('system');initPanel();} catch(e) {}
 }
 
 function initPanel() {
@@ -7090,7 +6794,7 @@ async function clearServerCache() {
   el.style.display = 'block';
   el.textContent = 'Clearing...';
   try {
-    var r = await api('cache/clear');
+    var r = await api('cache/clear', {});
     if (r.error) { el.textContent = '⚠ ' + r.error; el.style.color = 'var(--red)'; }
     else {
       var items = r.cleared && r.cleared.length ? r.cleared.join(', ') : 'nothing to clear';

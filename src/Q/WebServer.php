@@ -573,6 +573,8 @@ class Q_WebServer
 		if ($result === true) {
 			// Handshake complete — treat like a normal client
 			unset(self::$tlsPending[$key]);
+            self::$clientInfo[$key]=array('ip'=>Q_WebServer_Proxy::peerIp(stream_socket_get_name($client,true))??'0.0.0.0','connectTime'=>microtime(true));
+            self::$keepAliveCount[$key]=0;
 			self::$clientWatchers[$key] = Q_Evented::onReadable(
 				$client,
 				function ($c) { Q_WebServer::onClientData($c); }
@@ -885,7 +887,7 @@ class Q_WebServer
 			// in parseRequest(), defaulting to 127.0.0.1
 			$ip = '127.0.0.1';
 		} else {
-			$ip = $peer ? explode(':', $peer)[0] : '0.0.0.0';
+			$ip = Q_WebServer_Proxy::peerIp($peer) ?? '0.0.0.0';
 		}
 		self::$clientInfo[$key] = array(
 			'ip' => $ip,
@@ -928,18 +930,8 @@ class Q_WebServer
 	 */
 	static function requestComplete($buf)
 	{
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		if ($headerEnd === false) return false;
-		if ($buf[0] !== 'P') return true;   // only POST/PUT/PATCH carry a body
-		if (preg_match('/transfer-encoding:\s*chunked/i', $buf)) {
-			$bodyPart = substr($buf, $headerEnd + 4);
-			return strpos($bodyPart, "\r\n0\r\n") !== false
-				|| strpos($bodyPart, "\n0\n") !== false;
-		}
-		$cl = 0;
-		if (preg_match('/content-length:\s*(\d+)/i', $buf, $m)) $cl = (int) $m[1];
-		if ($cl <= 0) return true;
-		return (strlen($buf) - $headerEnd - 4) >= $cl;
+		$frame = Q_WebServer_HttpFraming::inspect($buf, self::$maxPostSize);
+		return $frame['complete'] || $frame['error'] !== 0;
 	}
 
 	static function onClientData($client)
@@ -951,10 +943,17 @@ class Q_WebServer
 		// any incoming data (HTTP pipelining) — don't try to parse yet.
 		if ((self::$clientState[$key] ?? 'reading') === 'waiting') {
 			$chunk = @fread($client, 65536);
+			if ($chunk === '' && !feof($client)) return;
 			if ($chunk === false || $chunk === '') {
 				// Client disconnected while we were processing their request.
 				// Mark as dead — the Pool will detect this when it tries to write.
 				self::$clientState[$key] = 'dead';
+				return;
+			}
+			if (strlen(self::$buffers[$key]) + strlen($chunk) > Q_WebServer_HttpFraming::bufferLimit(self::$maxPostSize)) {
+				// A response may already be in flight. Close without interleaving
+				// another HTTP response with the worker's bytes.
+				self::closeClient($key);
 				return;
 			}
 			self::$buffers[$key] .= $chunk;
@@ -976,7 +975,14 @@ class Q_WebServer
 
 		if (!$havePipelined) {
 			$chunk = @fread($client, 65536);
+			if ($chunk === '' && !feof($client)) return;
 			if ($chunk === false || $chunk === '') {
+				self::closeClient($key);
+				return;
+			}
+			if (strlen(self::$buffers[$key]) + strlen($chunk) > Q_WebServer_HttpFraming::bufferLimit(self::$maxPostSize)) {
+				self::sendResponse($client, 413, 'Payload Too Large',
+					'text/plain; charset=utf-8', array('Connection'=>'close'));
 				self::closeClient($key);
 				return;
 			}
@@ -984,35 +990,16 @@ class Q_WebServer
 			$buf = self::$buffers[$key];
 		}
 
-		// Wait for complete headers
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		if ($headerEnd === false) {
-			if (strlen($buf) > 65536) self::closeClient($key);
+		$frame = Q_WebServer_HttpFraming::inspect($buf, self::$maxPostSize, true);
+		if ($frame['error']) {
+			$messages = array(400=>'Bad Request', 413=>'Payload Too Large',
+				431=>'Request Header Fields Too Large', 501=>'Not Implemented');
+			self::sendResponse($client, $frame['error'], $messages[$frame['error']] ?? 'Bad Request',
+				'text/plain; charset=utf-8', array('Connection'=>'close'));
+			self::closeClient($key);
 			return;
 		}
-
-		// Wait for complete body on POST/PUT/PATCH
-		$firstChar = $buf[0];
-		if ($firstChar === 'P') { // POST, PUT, PATCH all start with P
-			$cl = 0;
-			$isChunked = (bool) preg_match('/transfer-encoding:\s*chunked/i', $buf);
-			if (preg_match('/content-length:\s*(\d+)/i', $buf, $m)) {
-				$cl = (int) $m[1];
-			}
-			// Respect PHP's post_max_size (default 8M)
-			if ($cl > self::$maxPostSize) {
-				self::sendResponse($client, 413, 'Payload Too Large');
-				self::closeClient($key);
-				return;
-			}
-			if ($isChunked) {
-				// Chunked: wait for terminating 0\r\n\r\n
-				$bodyPart = substr($buf, $headerEnd + 4);
-				if (strpos($bodyPart, "\r\n0\r\n") === false && strpos($bodyPart, "\n0\n") === false) return;
-			} elseif ($cl > 0) {
-				if (strlen($buf) - $headerEnd - 4 < $cl) return;
-			}
-		}
+		if (!$frame['complete']) return;
 
 		// Cancel read timeout (request received)
 		if (isset(self::$timeoutWatchers[$key])) {
@@ -1020,19 +1007,10 @@ class Q_WebServer
 			unset(self::$timeoutWatchers[$key]);
 		}
 
-		// Calculate consumed bytes for pipelining support
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		$bodyLen = 0;
-		$firstChar = $buf[0];
-		if ($firstChar === 'P') { // POST/PUT/PATCH
-			if (preg_match('/content-length:\s*(\d+)/i', $buf, $clm)) {
-				$bodyLen = (int) $clm[1];
-			}
-		}
-		$consumed = $headerEnd + 4 + $bodyLen;
+		$consumed = $frame['consumed'];
 
 		$start = microtime(true);
-		$parsed = self::parseRequest($buf);
+		$parsed = self::parsedFrame($frame);
 
 		// Parse cookies into $parsed for auth checks in parent process
 		$parsed['cookies'] = self::parseCookieHeader(
@@ -1078,7 +1056,10 @@ class Q_WebServer
 
 		// Resolve proxy headers for real client IP
 		$directIp = self::$clientInfo[$key]['ip'] ?? '0.0.0.0';
-		$parsed['clientIp'] = Q_WebServer_Proxy::clientIp($directIp, $parsed['headers']);
+		$parsed['_directIp']=$directIp;
+        $parsed['_isTls']=!empty(stream_get_meta_data($client)['crypto']);
+        $parsed['_scheme']=Q_WebServer_Proxy::clientProto($directIp,$parsed['headers'],$parsed['_isTls']);
+        $parsed['clientIp'] = Q_WebServer_Proxy::clientIp($directIp, $parsed['headers']);
 		$parsed['_remoteAddr'] = $parsed['clientIp'];
 		$peer = stream_socket_get_name($client, true);
 		$parsed['_remotePort'] = $peer ? (int) substr(strrchr($peer, ':'), 1) : 0;
@@ -1088,7 +1069,8 @@ class Q_WebServer
 		if ($maxKeepAlive === null) $maxKeepAlive = (int) Q_Config::get('Q', 'webserver', 'keepAlive', 'max', 100);
 		$connHeader = strtolower($parsed['headers']['connection'] ?? 'keep-alive');
 		self::$keepAliveCount[$key] = (self::$keepAliveCount[$key] ?? 0) + 1;
-		$parsed['_keepAlive'] = ($connHeader !== 'close')
+		$parsed['_keepAlive'] = (!in_array('close', array_map('trim', explode(',', $connHeader)), true))
+			&& strtolower($parsed['headers']['upgrade'] ?? '') !== 'websocket'
 			&& self::$keepAliveCount[$key] < $maxKeepAlive;
 		// Propagate into headers array so processResponse can access it
 		$parsed['headers']['_keepAlive'] = $parsed['_keepAlive'];
@@ -1263,29 +1245,17 @@ class Q_WebServer
 			}
 		}
 
-		if ($path === '/Q/health') {
-			if (Q_Config::get('Q', 'dashboard', null) === false) {
-				return array('status' => 404, 'body' => 'Not found');
-			}
-			$stats = Q_WebServer_Dashboard::getStats();
-			$result = array('status' => 'ok') + $stats;
-			if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
-				$result['cluster'] = Q_WebServer_Cluster::status();
-			}
-			if (class_exists('Q_WebServer_Boot', false) && Q_WebServer_Boot::$adapter) {
-				$result['boot'] = Q_WebServer_Boot::status();
-			}
-			return array('status'=>200, 'body'=>json_encode($result),
-				'headers'=>array('Content-Type'=>'application/json'));
-		}
-		if ($path === '/Q/metrics') {
-			if (class_exists('Q_WebServer_Metrics', false)) {
-				return array('status'=>200,
-					'body' => Q_WebServer_Metrics::prometheus(),
-					'headers'=>array('Content-Type'=>'text/plain; version=0.0.4'));
-			}
-			return array('status'=>404, 'body'=>'Metrics not enabled');
-		}
+        if ($path==='/Q/health') {
+            if (Q_Config::get('Q','dashboard',null)===false) return array('status'=>404,'body'=>'Not found');
+            $result=Q_WebServer_Dashboard::health($parsed);
+            return array('status'=>200,'body'=>json_encode($result),'headers'=>array('Content-Type'=>'application/json','Cache-Control'=>'no-store'));
+        }
+        if (in_array($path,array('/Q/metrics','/Q/stats'),true)) {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
+            if ($path==='/Q/stats') return array('status'=>200,'body'=>json_encode(Q_WebServer_Dashboard::getStats()),'headers'=>array('Content-Type'=>'application/json','Cache-Control'=>'no-store'));
+            if (class_exists('Q_WebServer_Metrics',false)) return array('status'=>200,'body'=>Q_WebServer_Metrics::prometheus(),'headers'=>array('Content-Type'=>'text/plain; version=0.0.4','Cache-Control'=>'no-store'));
+            return array('status'=>404,'body'=>'Metrics not enabled');
+        }
 		if ($path === '/Q/attestation') {
 			$attFile = __DIR__ . '/WebServer/Trust.php';
 			if (is_file($attFile)) {
@@ -1330,6 +1300,7 @@ class Q_WebServer
 			return array('status' => 404, 'body' => 'Clustering not active');
 		}
 		if ($path === '/Q/cluster/status') {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
 			if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
 				return array('status' => 200,
 					'body' => json_encode(Q_WebServer_Cluster::status()),
@@ -1400,47 +1371,16 @@ class Q_WebServer
 				'headers' => array('Content-Type' => 'application/json'));
 		}
 
-		if ($path === '/Q/phpinfo') {
-			ob_start();
-			phpinfo();
-			$html = self::phpinfoHtml(ob_get_clean());
-			return array('status' => 200, 'body' => $html,
-				'headers' => array('Content-Type' => 'text/html; charset=utf-8'));
-		}
-
-		if ($path === '/Q/dashboard' || $path === '/Q/dashboard/') {
-			if (Q_Config::get('Q', 'dashboard', null) === false) {
-				return array('status' => 404, 'body' => 'Not found');
-			}
-			// Static dashboard token (from config)
-			$token = Q_Config::get('Q', 'dashboard', 'token', null);
-			if ($token !== null) {
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$given = $qp['token'] ?? '';
-				if ($given !== $token) {
-					return array('status' => 403, 'body' => 'Forbidden — token required',
-						'headers' => array('Content-Type' => 'text/plain'));
-				}
-			}
-			// Panel password — require a valid session cookie
-			if (Q_WebServer_Panel::hasPassword()) {
-				$cookie = $parsed['cookies']['Q_panel_token'] ?? '';
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$qToken = $qp['token'] ?? '';
-				if (!Q_WebServer_Panel::validateToken($cookie)
-					&& !Q_WebServer_Panel::validateToken($qToken)
-					&& ($token === null || $qToken !== $token)
-				) {
-					// Redirect to panel (which has the login form)
-					return array('status' => 302, 'body' => '',
-						'headers' => array('Location' => '/Q/panel'));
-				}
-			}
-			return array('status'=>200, 'body'=>Q_WebServer_Dashboard::renderHtml($parsed),
-				'headers'=>array('Content-Type'=>'text/html; charset=utf-8'));
-		}
+        if ($path==='/Q/phpinfo') {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
+            ob_start();phpinfo();$html=self::phpinfoHtml(ob_get_clean());
+            return array('status'=>200,'body'=>$html,'headers'=>array('Content-Type'=>'text/html; charset=utf-8','Cache-Control'=>'no-store'));
+        }
+        if ($path==='/Q/dashboard'||$path==='/Q/dashboard/') {
+            if (Q_Config::get('Q','dashboard',null)===false) return array('status'=>404,'body'=>'Not found');
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>302,'body'=>'','headers'=>array('Location'=>'/Q/panel?next=%2FQ%2Fdashboard','Cache-Control'=>'no-store'));
+            return array('status'=>200,'body'=>Q_WebServer_Dashboard::renderHtml($parsed),'headers'=>array('Content-Type'=>'text/html; charset=utf-8','Cache-Control'=>'no-store'));
+        }
 		if (self::isBlocked($path)) {
 			return array('status'=>403, 'body'=>self::renderErrorPage(403, $path),
 				'headers'=>array('Content-Type'=>'text/plain'));
@@ -1820,43 +1760,14 @@ class Q_WebServer
 		$__tp['wellknown'] = hrtime(true);
 		// 3. Dashboard + Panel + WebSocket + Health (/Q/*)
 		if (strpos($path, '/Q/') === 0) {
-			if ($path === '/Q/ws') {
-				if (Q_Config::get('Q', 'dashboard', null) === false) {
-					self::sendResponse($client, 404, 'Not found');
-					return false;
-				}
-				// Authenticate: require panel session token or dashboard token
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$wsToken = $qp['token'] ?? '';
-				$cookieToken = $parsed['cookies']['Q_panel_token'] ?? '';
-				$authed = false;
-				// Check query token against panel sessions
-				if ($wsToken && Q_WebServer_Panel::validateToken($wsToken)) {
-					$authed = true;
-				}
-				// Check cookie against panel sessions
-				if (!$authed && $cookieToken && Q_WebServer_Panel::validateToken($cookieToken)) {
-					$authed = true;
-				}
-				// Check against static dashboard token
-				$dashToken = Q_Config::get('Q', 'dashboard', 'token', null);
-				if ($dashToken !== null && ($wsToken === $dashToken || $cookieToken === $dashToken)) {
-					$authed = true;
-				}
-				// If no password is set yet (first run), allow unauthenticated
-				if (!Q_WebServer_Panel::hasPassword()) {
-					$authed = true;
-				}
-				if (!$authed) {
-					self::sendResponse($client, 403, 'Forbidden — token required');
-					return false;
-				}
-				$upgraded = Q_WebSocket::upgrade(
-					$client, $parsed['headers'], null, 'dashboard'
-				);
-				return $upgraded; // true = keep open
-			}
+            if ($path==='/Q/ws') {
+                if (Q_Config::get('Q','dashboard',null)===false) {self::sendResponse($client,404,'Not found');return false;}
+                if (!Q_WebServer_Dashboard::authorized($parsed)
+                    || (!empty($parsed['cookies']) && !Q_WebServer_PanelAuth::sameOrigin($parsed))) {
+                    self::sendResponse($client,403,'Authenticated same-origin connection required');return false;
+                }
+                return Q_WebSocket::upgrade($client,$parsed['headers'],null,'dashboard','/Q/ws',$parsed,true);
+            }
 			// Documentation viewer
 			if ($path === '/Q/docs/marked.min.js') {
 				$jsPath = self::$serverDir . '/web/js/marked.min.js';
@@ -1868,6 +1779,7 @@ class Q_WebServer
 				}
 			}
 			if ($path === '/Q/phpinfo') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
 				ob_start();
 				phpinfo();
 				$html = self::phpinfoHtml(ob_get_clean());
@@ -1903,34 +1815,17 @@ class Q_WebServer
 					'application/json');
 				return false;
 			}
-			if ($path === '/Q/health') {
-				if (Q_Config::get('Q', 'dashboard', null) === false) {
-					self::sendResponse($client, 404, 'Not found');
-					return false;
-				}
-				$stats = Q_WebServer_Dashboard::getStats();
-				$result = array('status' => 'ok') + $stats;
-				if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
-					$result['cluster'] = Q_WebServer_Cluster::status();
-				}
-				if (class_exists('Q_WebServer_Boot', false) && Q_WebServer_Boot::$adapter) {
-					$result['boot'] = Q_WebServer_Boot::status();
-				}
-				self::sendResponse($client, 200,
-					json_encode($result),
-					'application/json');
-				return false;
-			}
-			if ($path === '/Q/metrics') {
-				if (class_exists('Q_WebServer_Metrics', false)) {
-					self::sendResponse($client, 200,
-						Q_WebServer_Metrics::prometheus(),
-						'text/plain; version=0.0.4');
-				} else {
-					self::sendResponse($client, 404, 'Metrics not enabled');
-				}
-				return false;
-			}
+            if ($path==='/Q/health') {
+                if (Q_Config::get('Q','dashboard',null)===false) {self::sendResponse($client,404,'Not found');return false;}
+                $result=Q_WebServer_Dashboard::health($parsed);
+                self::sendResponse($client,200,json_encode($result),'application/json',array('Cache-Control'=>'no-store'));return false;
+            }
+            if ($path==='/Q/metrics') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
+                if (class_exists('Q_WebServer_Metrics',false)) self::sendResponse($client,200,Q_WebServer_Metrics::prometheus(),'text/plain; version=0.0.4',array('Cache-Control'=>'no-store'));
+                else self::sendResponse($client,404,'Metrics not enabled');
+                return false;
+            }
 			if ($path === '/Q/attestation') {
 				$trustFile = __DIR__ . '/WebServer/Trust.php';
 				if (is_file($trustFile)) {
@@ -1966,6 +1861,7 @@ class Q_WebServer
 				return false;
 			}
 			if ($path === '/Q/cluster/status') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
 				if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
 					self::sendResponse($client, 200,
 						json_encode(Q_WebServer_Cluster::status()),
@@ -1997,7 +1893,7 @@ class Q_WebServer
 				function ($sk, $msg) use ($path) {
 					Q_WebSocket::dispatchEvent($sk, $msg, $path);
 				},
-				null, $path
+				null, $path, $parsed
 			);
 			return $upgraded;
 		}
@@ -3837,16 +3733,8 @@ HTML;
 		$_SERVER['REQUEST_TIME']      = time();
 		$_SERVER['REQUEST_TIME_FLOAT']= microtime(true);
 
-		// ── HTTPS detection (direct TLS or proxy header) ──
-		$isHttps = !empty(self::$tlsSocket);
-		$fwdProto = $parsed['headers']['x-forwarded-proto'] ?? '';
-		if (strtolower($fwdProto) === 'https') $isHttps = true;
-		// CloudFront
-		$cfProto = $parsed['headers']['cloudfront-forwarded-proto'] ?? '';
-		if (strtolower($cfProto) === 'https') $isHttps = true;
-		// Cloudflare
-		$cfVisitor = $parsed['headers']['cf-visitor'] ?? '';
-		if (strpos($cfVisitor, '"https"') !== false) $isHttps = true;
+		// The listener resolved trusted proxy metadata and the TLS state of this connection.
+		$isHttps = ($parsed['_scheme'] ?? 'http') === 'https';
 		$_SERVER['REQUEST_SCHEME']    = $isHttps ? 'https' : 'http';
 		$_SERVER['HTTPS']             = $isHttps ? 'on' : '';
 
@@ -4121,160 +4009,25 @@ HTML;
 
 	static function parseRequest($raw)
 	{
-		$headerEnd = strpos($raw, "\r\n\r\n");
-		$headerBlock = substr($raw, 0, $headerEnd);
-		$body = substr($raw, $headerEnd + 4);
+		return self::parsedFrame(Q_WebServer_HttpFraming::inspect($raw, self::$maxPostSize, true));
+	}
 
-		// Trim body to Content-Length if present (prevents pipelined
-		// request data from bleeding into this request's body)
-		if (preg_match('/content-length:\s*(\d+)/i', $headerBlock, $_clm)) {
-			$cl = (int) $_clm[1];
-			if (strlen($body) > $cl) {
-				$body = substr($body, 0, $cl);
-			}
+	private static function parsedFrame($frame)
+	{
+		if ($frame['error'] || !$frame['complete']) {
+			return array('method'=>'GET', 'uri'=>'/', 'path'=>'/', 'query'=>'',
+				'headers'=>array(), 'body'=>'', 'httpVersion'=>'1.0',
+				($frame['flag'] ?? '_malformed')=>true, '_framingStatus'=>$frame['error'] ?: 400);
 		}
-
-		// Fast request line parse
-		$rlEnd = strpos($headerBlock, "\r\n");
-		$requestLine = $rlEnd !== false ? substr($headerBlock, 0, $rlEnd) : $headerBlock;
-
-		if (!preg_match('#^(\w+)\s+([^\s]+)\s+HTTP/(\d\.\d)#', $requestLine, $m)) {
-			return array(
-				'method' => 'GET', 'uri' => '/', 'path' => '/',
-				'query' => '', 'headers' => array(), 'body' => '',
-				'httpVersion' => '1.0', '_malformed' => true
-			);
-		}
-
-		// Issue #1: HTTP methods are case-sensitive per RFC 9110 §9.1.
-		// Standard methods are uppercase. We reject non-standard casing
-		// with 501 Not Implemented (same as nginx/Apache behavior).
-		$method = $m[1];
-		$knownMethods = array('GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS','TRACE','CONNECT');
-		if (!in_array($method, $knownMethods, true)) {
-			// Check if it's a known method with wrong case
-			if (in_array(strtoupper($method), $knownMethods, true)) {
-				return array(
-					'method' => $method, 'uri' => $m[2], 'path' => '/',
-					'query' => '', 'headers' => array(), 'body' => '',
-					'httpVersion' => $m[3], '_badMethod' => true
-				);
-			}
-			// Unknown method — allow it through (extensions are valid per RFC)
-		}
-
-		$uri = $m[2];
-		$httpVersion = $m[3];
-
-		// Fast path parsing — avoid parse_url for simple paths
+		$method = $frame['method']; $uri = $frame['uri']; $httpVersion = $frame['httpVersion'];
 		$qPos = strpos($uri, '?');
-		if ($qPos !== false) {
-			$path = urldecode(substr($uri, 0, $qPos));
-			$query = substr($uri, $qPos + 1);
-		} else {
-			$path = urldecode($uri);
-			$query = '';
-		}
-		// Collapse double slashes
-		if (strpos($path, '//') !== false) {
-			$path = preg_replace('#/+#', '/', $path);
-		}
-
-		// Issue #2: RFC-compliant header parsing
-		$headers = array();
-		$rawHeaders = array();
-		$hostCount = 0;
-		$pos = $rlEnd !== false ? $rlEnd + 2 : strlen($headerBlock);
-		$len = strlen($headerBlock);
-		while ($pos < $len) {
-			$nlPos = strpos($headerBlock, "\r\n", $pos);
-			if ($nlPos === false) $nlPos = $len;
-
-			// Check for continuation line (starts with SP or TAB) — obs-fold, RFC 9110 §5.2
-			$firstChar = $pos < $len ? $headerBlock[$pos] : '';
-			if (($firstChar === ' ' || $firstChar === "\t") && !empty($lastKey)) {
-				// Append to previous header value
-				$continuation = trim(substr($headerBlock, $pos, $nlPos - $pos), " \t");
-				$headers[$lastKey] .= ' ' . $continuation;
-				$pos = $nlPos + 2;
-				continue;
-			}
-
-			$colonPos = strpos($headerBlock, ':', $pos);
-			if ($colonPos !== false && $colonPos < $nlPos) {
-				$k = substr($headerBlock, $pos, $colonPos - $pos);
-
-				// Validate header name — must be a valid token (RFC 9110 §5.1)
-				// token = 1*tchar, tchar = letters, digits, !#$%&'*+-.^_`|~
-				if (!preg_match('/^[A-Za-z0-9!#$%&\'*+\-.^_`|~]+$/', $k)) {
-					// Invalid characters in header name → reject request
-					return array(
-						'method' => $method, 'uri' => $uri, 'path' => $path,
-						'query' => $query, 'headers' => array(), 'body' => '',
-						'httpVersion' => $httpVersion, '_badHeaders' => true
-					);
-				}
-
-				// Trim both sides: SP and HTAB only (RFC 9110 §5.5)
-				$v = trim(substr($headerBlock, $colonPos + 1, $nlPos - $colonPos - 1), " \t");
-
-				// Preserve raw header line with original case for getallheaders()
-				$rawHeaders[] = $k . ': ' . $v;
-
-				$k = strtolower($k);
-
-				// Duplicate header handling
-				if ($k === 'host') {
-					$hostCount++;
-					if ($hostCount > 1) {
-						// Multiple Host headers → reject (RFC 9110 §7.2, common attack vector)
-						return array(
-							'method' => $method, 'uri' => $uri, 'path' => $path,
-							'query' => $query, 'headers' => array(), 'body' => '',
-							'httpVersion' => $httpVersion, '_duplicateHost' => true
-						);
-					}
-				}
-
-				// RFC 9110 §5.3: multiple headers → combine with ", "
-				// Exceptions: Set-Cookie is special but that's a response header
-				if (isset($headers[$k])) {
-					$headers[$k] .= ', ' . $v;
-				} else {
-					$headers[$k] = $v;
-				}
-				$lastKey = $k;
-			}
-			$pos = $nlPos + 2;
-		}
-
-		// HTTP/1.0 defaults to Connection: close
-		if ($httpVersion === '1.0' && !isset($headers['connection'])) {
-			$headers['connection'] = 'close';
-		}
-
-		// Decode chunked transfer-encoding
-		if (isset($headers['transfer-encoding'])
-			&& stripos($headers['transfer-encoding'], 'chunked') !== false
-			&& $body
-		) {
-			$decoded = '';
-			$pos = 0;
-			while ($pos < strlen($body)) {
-				$nlPos = strpos($body, "\r\n", $pos);
-				if ($nlPos === false) break;
-				$chunkSize = hexdec(substr($body, $pos, $nlPos - $pos));
-				if ($chunkSize === 0) break;
-				$pos = $nlPos + 2;
-				$decoded .= substr($body, $pos, $chunkSize);
-				$pos += $chunkSize + 2; // skip chunk data + \r\n
-			}
-			$body = $decoded;
-			unset($headers['transfer-encoding']);
-			$headers['content-length'] = (string) strlen($body);
-		}
-
-		return compact('method', 'uri', 'path', 'query', 'headers', 'body', 'httpVersion', 'rawHeaders');
+		$path = urldecode($qPos === false ? $uri : substr($uri, 0, $qPos));
+		$query = $qPos === false ? '' : substr($uri, $qPos + 1);
+		if (strpos($path, '//') !== false) $path = preg_replace('#/+#', '/', $path);
+		$headers = $frame['headers']; $rawHeaders = $frame['rawHeaders']; $body = $frame['body'];
+		if ($httpVersion === '1.0' && !isset($headers['connection'])) $headers['connection'] = 'close';
+		return compact('method', 'uri', 'path', 'query', 'headers', 'body', 'httpVersion', 'rawHeaders')
+			+ array('_consumed'=>$frame['consumed']);
 	}
 
 	/**
@@ -4554,7 +4307,7 @@ HTML;
 	{
 		static $reasons = array(
 			200=>'OK', 301=>'Moved Permanently', 304=>'Not Modified',
-			400=>'Bad Request', 403=>'Forbidden', 404=>'Not Found',
+			302=>'Found', 400=>'Bad Request', 401=>'Unauthorized',403=>'Forbidden',404=>'Not Found',405=>'Method Not Allowed',409=>'Conflict',415=>'Unsupported Media Type',
 			413=>'Payload Too Large', 429=>'Too Many Requests',
 			431=>'Request Header Fields Too Large',
 			500=>'Internal Server Error', 502=>'Bad Gateway'
@@ -4571,20 +4324,26 @@ HTML;
 		if ($serverTag === null) {
 			$serverTag = 'QbixServer/' . (defined('QBIX_SERVER_VERSION') ? QBIX_SERVER_VERSION : '1.0');
 		}
-		$conn = $extra['Connection'] ?? 'keep-alive';
+		$conn=strtolower((string)($extra['Connection']??'keep-alive'));
+        if (!in_array($conn,array('close','keep-alive'),true)) $conn='close';
+        $type=str_replace(array("\r","\n","\0"),'',(string)$type);
 		unset($extra['Connection']);
 		$out = "HTTP/1.1 $status " . ($reasons[$status] ?? 'OK')
 			. "\r\nServer: $serverTag"
 			. "\r\nContent-Type: $type\r\nContent-Length: " . strlen($body)
 			. "\r\nConnection: $conn\r\n";
-		foreach ($extra as $k => $v) $out .= "$k: $v\r\n";
+		foreach ($extra as $k=>$v) {
+            if (in_array(strtolower($k),array('content-length','transfer-encoding','connection','content-type','server'),true)) continue;
+            $out.=Q_WebServer_Headers::headerLines($k,$v);
+        }
 		self::writeAll($client, $out . "\r\n" . $body);
 	}
 
 	static function sendRedirect($client, $loc, $permanent = false) {
 		$code = $permanent ? 301 : 302;
 		$text = $permanent ? 'Moved Permanently' : 'Found';
-		self::writeAll($client, "HTTP/1.1 $code $text\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+		$loc=str_replace(array("\r","\n","\0"),'',(string)$loc);
+        self::writeAll($client, "HTTP/1.1 $code $text\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 		self::$lastStatus = $code;
 	}
 
@@ -6340,6 +6099,7 @@ init();
 	 */
 	private static function normalizePanelConfig(&$data)
 	{
+        unset($data['passwordHash'],$data['sessions'],$data['_rateSalt'],$data['_loginAttempts']);
 		if (!empty($data['domains']) && is_array($data['domains'])) {
 			if (!isset($data['Q']) || !is_array($data['Q'])) $data['Q'] = array();
 			if (!isset($data['Q']['webserver']) || !is_array($data['Q']['webserver'])) $data['Q']['webserver'] = array();

@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/WebServer/Proxy.php';
 /**
  * @module Q
  */
@@ -29,13 +30,33 @@ class Q_WebSocket
 	static $roomWorkers = array();
 	/** Cached room patterns from config */
 	static $roomPatterns = null;
+    static $ipConnections=array();
+    static $idleTimer=null;
 
 	// ── Upgrade + framing (unchanged) ───────────────
 
-	static function upgrade($socket, $headers, $onMessage = null, $channel = null, $path = '/')
-	{
-		$key = $headers['sec-websocket-key'] ?? null;
-		if (!$key) return false;
+	static function upgrade($socket, $headers, $onMessage = null, $channel = null, $path = '/', $request=null, $control=false)
+    {
+        $headers=array_change_key_case($headers,CASE_LOWER);
+        $key=$headers['sec-websocket-key']??null;
+        if (!is_string($key)||strlen(base64_decode($key,true)?:'')!==16||($headers['sec-websocket-version']??'')!=='13') {
+            self::rejectUpgrade($socket,400,'Bad Request');return false;
+        }
+        $peer=Q_WebServer_Proxy::peerIp(@stream_socket_get_name($socket,true))??'';
+        $request=$request??array('headers'=>$headers,'_directIp'=>$peer,'_isTls'=>!empty(stream_get_meta_data($socket)['crypto']));
+        $origin=$headers['origin']??null;
+        if ($origin!==null&&!Q_WebServer_Proxy::allowedOrigin($origin,$request,Q_Config::get('Q','webserver','sockets','allowedOrigins',array()))) {
+            self::rejectUpgrade($socket,403,'Forbidden');return false;
+        }
+        $ip=$request['clientIp']??Q_WebServer_Proxy::clientIp($peer,$headers);
+        $ip=filter_var($ip,FILTER_VALIDATE_IP)?inet_ntop(inet_pton($ip)):'unknown';
+        $max=(int)Q_Config::get('Q','webserver','sockets','maxConnectionsPerIp',50);
+        if ($max>0&&(self::$ipConnections[$ip]??0)>=$max) {
+            self::rejectUpgrade($socket,429,'Too Many Requests');return false;
+        }
+        self::$ipConnections[$ip]=(self::$ipConnections[$ip]??0)+1;
+        if (self::$idleTimer===null) self::$idleTimer=Q_Evented::repeat(30.0,static function(){self::checkIdleConnections();});
+
 		$accept = base64_encode(sha1($key . self::GUID, true));
 		$resp = "HTTP/1.1 101 Switching Protocols\r\n"
 			. "Upgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -56,6 +77,8 @@ class Q_WebSocket
 			'socket' => $socket, 'watcher' => $watcher,
 			'channels' => array(), 'buffer' => '', 'onMessage' => $onMessage,
 			'protocol' => $proto,
+            'ip'=>$ip,'lastActivity'=>microtime(true),'msgWindowStart'=>microtime(true),'msgCount'=>0,
+            'control'=>$control?$request:null,
 		);
 
 		// Socket.IO: send Engine.IO OPEN handshake
@@ -75,6 +98,22 @@ class Q_WebSocket
 		return true;
 	}
 
+    static function rejectUpgrade($socket,$status,$reason)
+    {
+        @fwrite($socket,"HTTP/1.1 $status $reason\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    }
+
+    static function checkIdleConnections()
+    {
+        $timeout=(int)Q_Config::get('Q','webserver','sockets','idleTimeout',300);
+        if ($timeout<=0) return;
+        $now=microtime(true);
+        foreach(self::$clients as $sk=>$c) {
+            if ($now-$c['lastActivity']>$timeout) self::disconnect($sk);
+            elseif ($c['protocol']==='json' && $now-$c['lastActivity']>25) self::encodeAndSend($c['socket'],9,'');
+        }
+    }
+
 	const MAX_FRAME_SIZE = 1048576;   // 1MB max per frame
 	const MAX_BUFFER_SIZE = 2097152;  // 2MB max accumulated buffer
 
@@ -82,7 +121,8 @@ class Q_WebSocket
 	{
 		if (!isset(self::$clients[$sk])) return;
 		$data = @fread($socket, 65536);
-		if ($data === false || $data === '') {
+		if ($data === '' && !feof($socket)) return;
+        if ($data === false || $data === '') {
 			self::disconnect($sk);
 			return;
 		}
@@ -94,7 +134,11 @@ class Q_WebSocket
 			return;
 		}
 
-		while (($frame = self::decodeFrame(self::$clients[$sk]['buffer'])) !== null) {
+		while (isset(self::$clients[$sk])&&($frame=self::decodeFrame(self::$clients[$sk]['buffer'],true))!==null) {
+            $now=microtime(true);self::$clients[$sk]['lastActivity']=$now;
+            if ($now-self::$clients[$sk]['msgWindowStart']>=1) {self::$clients[$sk]['msgWindowStart']=$now;self::$clients[$sk]['msgCount']=0;}
+            $max=(int)Q_Config::get('Q','webserver','sockets','maxMessagesPerSecond',100);
+            if ($max>0&&++self::$clients[$sk]['msgCount']>$max) {self::disconnect($sk);return;}
 			switch ($frame['opcode']) {
 				case 0x1: // text
 					$cb = self::$clients[$sk]['onMessage'];
@@ -114,7 +158,7 @@ class Q_WebSocket
 		}
 	}
 
-	static function decodeFrame(&$buffer)
+	static function decodeFrame(&$buffer,$clientFrame=false)
 	{
 		$len = strlen($buffer);
 		if ($len < 2) return null;
@@ -122,6 +166,9 @@ class Q_WebSocket
 		$opcode = $b0 & 0x0F;
 		$masked = ($b1 >> 7) & 1;
 		$payloadLen = $b1 & 0x7F;
+        if ($clientFrame&&(!$masked||!($b0&128)||($b0&112)||!in_array($opcode,array(1,2,8,9,10),true)||($opcode>=8&&$payloadLen>125))) {
+            $buffer='';return array('opcode'=>8,'payload'=>'invalid frame');
+        }
 		$offset = 2;
 		if ($payloadLen === 126) {
 			if ($len < 4) return null;
@@ -133,7 +180,7 @@ class Q_WebSocket
 			$offset = 10;
 		}
 		// SECURITY: reject frames larger than MAX_FRAME_SIZE
-		if ($payloadLen > self::MAX_FRAME_SIZE) {
+		if ($payloadLen<0||$payloadLen > self::MAX_FRAME_SIZE) {
 			$buffer = '';
 			return array('opcode' => 0x8, 'payload' => 'frame too large');
 		}
@@ -176,6 +223,7 @@ class Q_WebSocket
 		if (!isset(self::$channels[$channel])) return;
 		foreach (self::$channels[$channel] as $sk => $_) {
 			if (isset(self::$clients[$sk])) {
+                if ($channel==='dashboard' && (empty(self::$clients[$sk]['control'])||!Q_WebServer_Dashboard::authorized(self::$clients[$sk]['control']))) {self::disconnect($sk);continue;}
 				$encoded = self::encodeSend($sk, $data);
 				self::encodeAndSend(self::$clients[$sk]['socket'], 0x1, $encoded);
 			}
@@ -184,7 +232,8 @@ class Q_WebSocket
 
 	static function subscribe($sk, $channel, $data = array())
 	{
-		if (!isset(self::$channels[$channel])) self::$channels[$channel] = array();
+		if ($channel==='dashboard'&&empty(self::$clients[$sk]['control'])) return;
+        if (!isset(self::$channels[$channel])) self::$channels[$channel] = array();
 		self::$channels[$channel][$sk] = true;
 		if (isset(self::$clients[$sk])) self::$clients[$sk]['channels'][$channel] = true;
 		// If a room worker exists for this channel, notify it
@@ -202,11 +251,14 @@ class Q_WebSocket
 	static function disconnect($sk)
 	{
 		if (!isset(self::$clients[$sk])) return;
-		self::notifyDisconnect($sk);
+		$ip=self::$clients[$sk]['ip']??null;
+        if ($ip!==null && isset(self::$ipConnections[$ip]) && --self::$ipConnections[$ip]<=0) unset(self::$ipConnections[$ip]);
+        self::notifyDisconnect($sk);
 		$w = self::$clients[$sk]['watcher'];
 		if ($w) Q_Evented::cancel($w);
 		foreach (self::$clients[$sk]['channels'] as $ch => $_) {
 			unset(self::$channels[$ch][$sk]);
+            if (empty(self::$channels[$ch])) unset(self::$channels[$ch]);
 			self::notifyRoomLeave($ch, $sk);
 		}
 		@fclose(self::$clients[$sk]['socket']);

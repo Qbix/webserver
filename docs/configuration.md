@@ -39,7 +39,11 @@ Create `config/server.json` next to your `web/` directory, or pass `--config=pat
 | `rateLimit.window` | 60 | Window in seconds |
 | `webserver.requestTimeout` | 30 | Seconds before killing a hung HTTP worker (0 = no limit) |
 | `dashboard` | (enabled) | Set to `false` to disable `/Q/dashboard`, `/Q/health`, and `/Q/ws` entirely |
-| `dashboard.token` | (none) | When set, dashboard requires `?token=VALUE` in the URL |
+| `dashboard.token` | (none) | Optional monitoring bearer credential; send `Authorization: Bearer VALUE` (never in URLs) |
+| `webserver.sockets.allowedOrigins` | [] | Additional exact application WebSocket origins (scheme, host, optional port) |
+| `webserver.sockets.maxConnectionsPerIp` | 50 | Maximum WebSocket connections per effective client IP; 0 disables |
+| `webserver.sockets.maxMessagesPerSecond` | 100 | Maximum incoming frames per second per connection; 0 disables |
+| `webserver.sockets.idleTimeout` | 300 | Idle WebSocket timeout in seconds; 0 disables |
 | `autoload.psr-4` | `{}` | PSR-4 namespace mappings: `{"App\\": "src/"}` |
 | `autoload.psr-0` | `{}` | PSR-0 prefix mappings: `{"Legacy_": "vendor/"}` |
 | `socket.io` | `"/socket.io"` | Socket.IO endpoint. Protocol detection + client JS at `{path}/socket.io.js`. `false` to disable. |

@@ -21,7 +21,7 @@
  *     }
  *   }}}
  *
- * Cloudflare IPs are in the default trusted list. Add your
+ * Only loopback is trusted by default. Add your
  * own load balancer IPs as needed.
  *
  * @class Q_WebServer_Proxy
@@ -54,7 +54,9 @@ class Q_WebServer_Proxy
 
 		// X-Forwarded-For: client, proxy1, proxy2
 		// Rightmost untrusted IP is the real client
+		if (!is_string($forwarded) || strlen($forwarded)>8192) return $directIp;
 		$ips = array_map('trim', explode(',', $forwarded));
+		foreach ($ips as $ip) if (!filter_var($ip,FILTER_VALIDATE_IP)) return $directIp;
 		for ($i = count($ips) - 1; $i >= 0; $i--) {
 			if (!self::isTrusted($ips[$i])) {
 				return $ips[$i];
@@ -83,7 +85,7 @@ class Q_WebServer_Proxy
 			'x-forwarded-proto'
 		));
 		$proto = $headers[$headerName] ?? '';
-		return strtolower($proto) === 'https' ? 'https' : 'http';
+		return is_string($proto) && strtolower(trim($proto)) === 'https' ? 'https' : 'http';
 	}
 
 	/**
@@ -108,6 +110,47 @@ class Q_WebServer_Proxy
 		return $headers['host'] ?? 'localhost';
 	}
 
+    /** Canonical serialized HTTP origin: never compare only hostnames. */
+    static function canonicalOrigin($value)
+    {
+        if (!is_string($value) || !preg_match('~^(https?)://([a-z0-9.-]+|\[[a-f0-9:]+\])(?::([0-9]{1,5}))?$~iD',$value,$m)) return null;
+        $scheme = strtolower($m[1]); $host = strtolower($m[2]);
+        $port = isset($m[3]) ? (int)$m[3] : ($scheme === 'https' ? 443 : 80);
+        if ($port < 1 || $port > 65535) return null;
+        if ($host[0] === '[' && !filter_var(substr($host,1,-1),FILTER_VALIDATE_IP,FILTER_FLAG_IPV6)) return null;
+        return $scheme.'://'.$host.(($scheme==='https'&&$port===443)||($scheme==='http'&&$port===80)?'':':'.$port);
+    }
+
+    static function requestOrigin($parsed)
+    {
+        $headers = array_change_key_case($parsed['headers'] ?? array(),CASE_LOWER);
+        $direct = $parsed['_directIp'] ?? '';
+        $host = $direct ? self::clientHost($direct,$headers) : ($headers['host'] ?? '');
+        $scheme = $parsed['_scheme'] ?? $parsed['scheme'] ?? null;
+        if ($scheme !== 'http' && $scheme !== 'https') $scheme = self::clientProto($direct,$headers,!empty($parsed['_isTls']));
+        return self::canonicalOrigin($scheme.'://'.$host);
+    }
+
+    /** Exact configured origin allowlist; non-browser missing origins are handled by callers. */
+    static function allowedOrigin($origin,$parsed,$configured=array())
+    {
+        $origin = self::canonicalOrigin($origin);
+        if (!$origin) return false;
+        if ($origin === self::requestOrigin($parsed)) return true;
+        foreach ((array)$configured as $candidate) if ($origin === self::canonicalOrigin($candidate)) return true;
+        return false;
+    }
+
+    /** Valid IP from a TCP peer endpoint, including IPv6. */
+    static function peerIp($peer)
+    {
+        if (!is_string($peer) || $peer === '') return null;
+        if (filter_var($peer,FILTER_VALIDATE_IP)) return inet_ntop(inet_pton($peer));
+        if (preg_match('/^\[([^\]]+)\]:[0-9]+$/D',$peer,$m)) $ip=$m[1];
+        else $ip=substr($peer,0,strrpos($peer,':') ?: 0);
+        return filter_var($ip,FILTER_VALIDATE_IP) ? inet_ntop(inet_pton($ip)) : null;
+    }
+
 	/**
 	 * Check if an IP is a trusted proxy.
 	 *
@@ -124,7 +167,9 @@ class Q_WebServer_Proxy
 				array('127.0.0.1', '::1')
 			);
 		}
+		if (!is_array(self::$trusted) || !filter_var($ip,FILTER_VALIDATE_IP)) return false;
 		foreach (self::$trusted as $range) {
+			if (!is_string($range)) continue;
 			if (strpos($range, '/') !== false) {
 				if (self::ipInCidr($ip, $range)) return true;
 			} else {
@@ -139,11 +184,10 @@ class Q_WebServer_Proxy
 	 */
 	static function ipInCidr($ip, $cidr)
 	{
-		list($subnet, $bits) = explode('/', $cidr);
-		$ip = ip2long($ip);
-		$subnet = ip2long($subnet);
-		if ($ip === false || $subnet === false) return false;
-		$mask = -1 << (32 - (int) $bits);
-		return ($ip & $mask) === ($subnet & $mask);
-	}
+        list($subnet,$bits)=explode('/',$cidr,2);
+        $a=@inet_pton($ip);$b=@inet_pton($subnet);
+        if ($a===false||$b===false||strlen($a)!==strlen($b)||!ctype_digit($bits)||(int)$bits>strlen($a)*8) return false;
+        $n=(int)$bits;$bytes=intdiv($n,8);$rest=$n%8;
+        return substr($a,0,$bytes)===substr($b,0,$bytes) && (!$rest || ((ord($a[$bytes])^ord($b[$bytes])) & (255 << (8-$rest)))===0);
+    }
 }

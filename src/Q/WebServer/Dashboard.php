@@ -83,7 +83,8 @@ class Q_WebServer_Dashboard
 			if ($name === 'PHPSESSID' || strpos($name, 'sessionId') === 0
 				|| strpos($name, 'Q_sessionId') === 0
 			) {
-				$sessionId = substr($val, 0, 12); // short prefix for display
+				static $salt=null; if ($salt===null) $salt=random_bytes(32);
+                $sessionId=substr(hash_hmac('sha256',(string)$val,$salt),0,12);
 				break;
 			}
 		}
@@ -97,7 +98,8 @@ class Q_WebServer_Dashboard
 			}
 		}
 
-		$entry = array('time' => date('H:i:s'), 'method' => $method,
+		$uri=explode('?',$uri,2)[0];
+        $entry = array('time' => date('H:i:s'), 'method' => $method,
 			'uri' => $uri, 'status' => $status, 'ms' => $ms, 'kind' => $kind,
 			'mem' => $memUsed, 'sid' => $sessionId);
 		self::$recentRequests[] = $entry;
@@ -244,33 +246,41 @@ class Q_WebServer_Dashboard
 		return $list;
 	}
 
-	static function handle($client, $parsed)
-	{
-		$p = $parsed['path'];
-		if ($p === '/Q/dashboard' || $p === '/Q/dashboard/') {
-			// If panel password is set, require auth (cookie or query token)
-			if (Q_WebServer_Panel::hasPassword()) {
-				$cookie = $parsed['cookies']['Q_panel_token'] ?? '';
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$qToken = $qp['token'] ?? '';
-				if (!Q_WebServer_Panel::validateToken($cookie)
-					&& !Q_WebServer_Panel::validateToken($qToken)
-				) {
-					Q_WebServer::sendRedirect($client,
-						'/Q/panel?next=' . urlencode('/Q/dashboard'));
-					return true;
-				}
-			}
-			Q_WebServer::sendResponse($client, 200, self::renderHtml($parsed), 'text/html; charset=utf-8');
-			return true;
-		}
-		if ($p === '/Q/stats') {
-			Q_WebServer::sendResponse($client, 200, json_encode(self::getStats()), 'application/json');
-			return true;
-		}
-		return false;
-	}
+    /** Authorization shared by direct and mesh diagnostics, including live sockets. */
+    static function health($parsed)
+    {
+        $result=array('status'=>'ok');
+        if (!self::authorized($parsed)) return $result;
+        $result+=self::getStats();
+        if (class_exists('Q_WebServer_Cluster',false) && Q_WebServer_Cluster::isActive()) $result['cluster']=Q_WebServer_Cluster::status();
+        if (class_exists('Q_WebServer_Boot',false) && Q_WebServer_Boot::$adapter) $result['boot']=Q_WebServer_Boot::status();
+        return $result;
+    }
+
+    static function authorized($parsed)
+    {
+        require_once __DIR__.'/PanelAuth.php';
+        if (Q_WebServer_PanelAuth::valid(Q_WebServer_PanelAuth::token($parsed))) return true;
+        $configured=Q_Config::get('Q','dashboard','token',null);
+        $auth=$parsed['headers']['authorization']??'';
+        return is_string($configured)&&$configured!==''&&preg_match('/^Bearer ([^\s]+)$/iD',$auth,$m)&&hash_equals($configured,$m[1]);
+    }
+
+    static function handle($client,$parsed)
+    {
+        $p=$parsed['path'];
+        if ($p==='/Q/dashboard'||$p==='/Q/dashboard/') {
+            if (Q_Config::get('Q','dashboard',null)===false) {Q_WebServer::sendResponse($client,404,'Not found');return true;}
+            if (!self::authorized($parsed)) {Q_WebServer::sendRedirect($client,'/Q/panel?next=%2FQ%2Fdashboard');return true;}
+            Q_WebServer::sendResponse($client,200,self::renderHtml($parsed),'text/html; charset=utf-8',array('Cache-Control'=>'no-store','X-Frame-Options'=>'DENY'));
+            return true;
+        }
+        if ($p==='/Q/stats') {
+            if (!self::authorized($parsed)) {Q_WebServer::sendResponse($client,401,'Authentication required');return true;}
+            Q_WebServer::sendResponse($client,200,json_encode(self::getStats()),'application/json',array('Cache-Control'=>'no-store'));return true;
+        }
+        return false;
+    }
 
 	// ── Cached stats (avoid shell calls every heartbeat) ──
 
@@ -401,28 +411,9 @@ class Q_WebServer_Dashboard
 
 	static function renderHtml($parsed)
 	{
-		$stats = json_encode(self::getStats());
-		$recent = json_encode(array_reverse(array_slice(self::$recentRequests, -50)));
-		$host = $parsed['headers']['host'] ?? 'localhost';
-
-		// Get auth token for WebSocket connection
-		$wsToken = '';
-		$cookie = $parsed['cookies']['Q_panel_token'] ?? '';
-		if ($cookie && Q_WebServer_Panel::validateToken($cookie)) {
-			$wsToken = $cookie;
-		}
-		if (!$wsToken) {
-			$qp = array();
-			if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-			$wsToken = $qp['token'] ?? '';
-		}
-		if (!$wsToken) {
-			$wsToken = Q_Config::get('Q', 'dashboard', 'token', '');
-		}
-
-		$tokenParam = $wsToken ? "?token=$wsToken" : '';
-		$wsUrl = "ws://$host/Q/ws$tokenParam";
-		$baseUrl = "http://$host";
+        $flags=JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_INVALID_UTF8_SUBSTITUTE;
+        $stats=json_encode(self::getStats(),$flags);
+        $recent=json_encode(array_reverse(array_slice(self::$recentRequests,-50)),$flags);
 		return <<<HTML
 <!DOCTYPE html>
 <html lang="en"><head>
@@ -521,7 +512,7 @@ transition:background .1s}
 <div class="log-wrap" id="log-wrap"><div id="log"></div></div></div>
 
 <script>
-var S=$stats,R=$recent,BASE='$baseUrl',
+var S=$stats,R=$recent,BASE=location.origin,
     L=document.getElementById('log'),SP=document.getElementById('spark'),
     LW=document.getElementById('log-wrap'),paused=false,MAX_LOG=300,
     sidFilter='',scFilter='',knownSids={},knownCodes={};
@@ -709,7 +700,7 @@ U(S);R.forEach(A);
 setInterval(function(){tickUp();tickSpark()},1000);
 tickUp();
 
-var ws;function C(){ws=new WebSocket('$wsUrl');
+var ws;function C(){ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/Q/ws');
 ws.onopen=function(){wsLive=true;tickUp()};
 ws.onmessage=function(e){var m=JSON.parse(e.data);if(m.type==='request'){A(m.entry);U(m.stats)}else if(m.type==='heartbeat'){U(m.stats)}};
 ws.onclose=function(){wsLive=false;tickUp();setTimeout(C,2000)}}

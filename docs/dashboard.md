@@ -1,6 +1,6 @@
 ## 📊 Live Dashboard
 
-Open `http://localhost/Q/dashboard` in your browser for a real-time server dashboard. Updates live via WebSocket — no polling, no page refreshes.
+Sign in at `/Q/panel`, then open `/Q/dashboard` in your browser for a real-time server dashboard. Updates live via WebSocket — no polling, no page refreshes.
 
 **What it shows:**
 
@@ -17,8 +17,8 @@ Open `http://localhost/Q/dashboard` in your browser for a real-time server dashb
 | URL | Format | Use case |
 |---|---|---|
 | `/Q/dashboard` | HTML | Browser — the visual dashboard |
-| `/Q/health` | JSON | Load balancers, uptime monitors (lightweight) |
-| `/Q/stats` | JSON | Monitoring systems — full stats payload |
+| `/Q/health` | JSON | Public liveness only; authenticated requests receive detailed stats |
+| `/Q/stats` | JSON | Authenticated monitoring systems — full stats payload |
 
 The `/Q/stats` JSON includes everything the dashboard shows, plus `sparkline` (60 data points), `topPaths`, `activeRooms`, `statusCodes` breakdown, and `cache` stats. Feed it to Grafana, Datadog, or your own monitoring.
 
@@ -26,7 +26,7 @@ The `/Q/stats` JSON includes everything the dashboard shows, plus `sparkline` (6
 
 ## ⚙️ Control Panel
 
-Password-protected admin panel at `/Q/panel`. First visit sets the password.
+Password-protected admin panel at `/Q/panel`. First visit shows only the password setup form; subsequent unauthenticated visits show only the login form.
 
 **Apps tab** — discovers sibling app directories (any folder with `web/` or `config/app.json`). Create new apps, serve them (hot-switches the document root), open in VS Code, run configure scripts. Editable apps directory path.
 
@@ -38,7 +38,7 @@ Password-protected admin panel at `/Q/panel`. First visit sets the password.
 
 **System tab** — PHP version, OS, extensions, memory limit. One-click Platform install: clones `github.com/Qbix/Platform`, runs `git submodule update --recursive`, sets up `local/paths.json`.
 
-The panel is restricted to localhost by default. Set `Q.panel.remote: true` in config to allow remote access.
+The panel is restricted to localhost by default. Set `Q.panel.remote: true` in config to allow remote access over HTTPS. Browser sessions use HttpOnly, SameSite=Strict cookies, with Secure host-only cookies on HTTPS. Use a trusted reverse proxy when terminating TLS externally. Only ordinary loopback HTTP is supported for browser development. For monitoring, set `Q.dashboard.token` and send `Authorization: Bearer YOUR_TOKEN`; query-string credentials are no longer accepted. See the [security upgrade guide](security-upgrade.md).
 
 ---
 

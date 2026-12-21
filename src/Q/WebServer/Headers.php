@@ -71,6 +71,18 @@ class Q_WebServer_Headers
 	 *  (needed for Accept-Encoding)
 	 * @return {boolean} true if response was fully handled
 	 */
+    static function headerLines($name,$values)
+    {
+        if (!is_string($name)||!preg_match("/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/D",$name)) return '';
+        $out='';
+        foreach ((array)$values as $value) {
+            if (!is_scalar($value)) continue;
+            $value=str_replace(array("\r","\n","\0"),'',(string)$value);
+            $out.=$name.': '.$value."\r\n";
+        }
+        return $out;
+    }
+
 	static function processResponse($client, $response, $requestHeaders)
 	{
 		$status = $response['status'] ?? 200;
@@ -83,9 +95,6 @@ class Q_WebServer_Headers
 		// any .php returned the whole page. Content-Length is left as-is --
 		// the spec requires it to describe what GET *would* have returned.
 		$reqMethod = strtoupper($response['_method'] ?? $requestHeaders['_method'] ?? '');
-		if ($reqMethod === 'HEAD') {
-			$body = '';
-		}
 
 		// ── X-Accel-Redirect ─────────────────────────────
 		// PHP script says "serve this internal file instead"
@@ -169,17 +178,17 @@ class Q_WebServer_Headers
 		}
 		$out = "HTTP/1.1 $status $reason\r\nServer: $serverTag\r\n";
 		foreach ($headers as $k => $v) {
-			foreach ((array) $v as $__v) $out .= "$k: $__v\r\n";
+			$out .= self::headerLines($k,$v);
 		}
 		// Multiple Set-Cookie headers (can't use the associative array for dupes)
 		if (count($cookieHeaders) > 1) {
 			// Remove the single Set-Cookie we added above
 			$out = preg_replace("/Set-Cookie:.*\r\n/", "", $out);
 			foreach ($cookieHeaders as $ch) {
-				$out .= "Set-Cookie: $ch\r\n";
+				$out .= self::headerLines("Set-Cookie",$ch);
 			}
 		}
-		@fwrite($client, $out . "\r\n" . $body);
+		@fwrite($client, $out . "\r\n" . ($reqMethod==='HEAD'?'':$body));
 		return true;
 	}
 
@@ -221,7 +230,7 @@ class Q_WebServer_Headers
 			$headers['Connection'] = 'close';
 
 			$out = "HTTP/1.1 200 OK\r\n";
-			foreach ($headers as $k => $v) foreach ((array) $v as $__v) $out .= "$k: $__v\r\n";
+			foreach ($headers as $k => $v) $out .= self::headerLines($k,$v);
 			fwrite($client, $out . "\r\n");
 
 			$fp = fopen($compressed['path'], 'rb');
@@ -247,7 +256,7 @@ class Q_WebServer_Headers
 			$headers['Connection'] = 'close';
 
 			$out = "HTTP/1.1 200 OK\r\n";
-			foreach ($headers as $k => $v) foreach ((array) $v as $__v) $out .= "$k: $__v\r\n";
+			foreach ($headers as $k => $v) $out .= self::headerLines($k,$v);
 			@fwrite($client, $out . "\r\n" . $body);
 			return;
 		}
@@ -257,7 +266,7 @@ class Q_WebServer_Headers
 		$headers['Connection'] = 'close';
 
 		$out = "HTTP/1.1 200 OK\r\n";
-		foreach ($headers as $k => $v) foreach ((array) $v as $__v) $out .= "$k: $__v\r\n";
+		foreach ($headers as $k => $v) $out .= self::headerLines($k,$v);
 		fwrite($client, $out . "\r\n");
 
 		$fp = fopen($fsPath, 'rb');

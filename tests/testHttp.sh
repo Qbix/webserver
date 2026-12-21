@@ -89,13 +89,14 @@ sleep 1
 # Clean stale auth state
 rm -f "$ROOT_DIR/local/panel.json" /tmp/qbix-panel.json
 rm -f "$ROOT_DIR/tests/local/panel.json"
+rm -f "$ROOT_DIR/local/panel-auth.json" "$ROOT_DIR/local/panel-auth.json.lock" "$ROOT_DIR/tests/local/panel-auth.json" "$ROOT_DIR/tests/local/panel-auth.json.lock"
 
 # Start with logging enabled
 mkdir -p /tmp/test-logs-$$
 echo "{\"Q\":{\"webserver\":{\"log\":{\"dir\":\"/tmp/test-logs-$$\"}}}}" > /tmp/test-http-cfg-$$.json
 
 cd "$ROOT_DIR"
-setsid php qbixserver.php --root=tests/web --port=$PORT \
+setsid php qbixserver.php --root=tests/web --port=$PORT --workers=2 --https-port=0 \
     --config=/tmp/test-http-cfg-$$.json \
     </dev/null >/dev/null 2>/dev/null &
 SERVER_PID=$!
@@ -407,12 +408,12 @@ if [ -n "$TOKEN" ] && [ "$TOKEN" != "NONE" ]; then
         && ok "Dashboard without auth → 302 redirect" \
         || fail "Dashboard no-auth" "status=$R"
 
-    # Dashboard with cookie → 200
-    R=$(timeout 3 curl -s -o /dev/null -w '%{http_code}' -b "Q_panel_token=$TOKEN" \
+    # Dashboard with bearer → 200
+    R=$(timeout 3 curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
         "http://$HOST:$PORT/Q/dashboard")
     [ "$R" = "200" ] \
-        && ok "Dashboard with cookie → 200" \
-        || fail "Dashboard cookie" "status=$R"
+        && ok "Dashboard with bearer → 200" \
+        || fail "Dashboard bearer" "status=$R"
 
     # Login with wrong password
     R=$(timeout 3 curl -s -X POST -H 'Content-Type: application/json' \

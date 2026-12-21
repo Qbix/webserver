@@ -1,5 +1,7 @@
 # ⚡ Qbix Server v2
 
+**2.6.0 security and reliability update:** read the [upgrade guide](docs/security-upgrade.md) before upgrading, especially if you use remote panel access, monitoring, reverse proxies, or WebSockets. This is Qbix WebServer, not SafeServer, and retains its existing single-owner administration model.
+
 https://qbixserver.com is an all-in-one server that handles everything for you. Drop files in folders. Get real-time applications that can handle millions of users. Produce and distribute [standalone binaries](#single-binary-distribution) that run on Linux, Mac, Windows, and now iOS and Android too. Qbix Server v2 lets you build secure decentralized apps that can even work offline, over WiFi and Bluetooth.
 
 When serving millions of people, safety becomes very important. [Learn why the server is written in PHP.](#why-php) Today's PHP ecosystem has also produced thousands of useful web frameworks including OwnCloud, WordPress, Magento, Drupal, Symfony, Laravel, and more. Qbix Server can [run them all, unmodified](#supported-frameworks). It also gives you a dashboard and visual control panel to manage all your apps, domains, certificates, etc. in one place.
@@ -318,8 +320,8 @@ php qbixserver.php --port=8080  # done
 | **PHP execution** | `.php` files in document root run in-process or via pre-fork worker pool |
 | **Compression** | On-the-fly gzip/brotli + pre-compressed `.gz`/`.br` siblings |
 | **WebSocket** | RFC 6455 upgrade on any path |
-| **Dashboard** | Live stats at `/Q/dashboard` — request rates, memory, status codes |
-| **Health check** | JSON at `/Q/health` — for load balancers and monitoring |
+| **Dashboard** | Authenticated live stats at `/Q/dashboard` — request rates, memory, status codes |
+| **Health check** | Public liveness at `/Q/health`; detailed diagnostics require authentication |
 | **Control panel** | Password-protected at `/Q/panel` — manage apps and scripts |
 | **Rate limiting** | Per-IP with configurable windows and burst limits |
 | **Security** | Path traversal blocked, dotfiles blocked, 431 for oversized headers, 400 for malformed requests |

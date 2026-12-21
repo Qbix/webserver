@@ -62,6 +62,10 @@ if (is_file(__DIR__ . '/README.md')) {
 	$phar->addFile(__DIR__ . '/README.md', 'README.md');
 }
 
+foreach (array('LICENSE', 'RELEASE_NOTES.md') as $doc) {
+	if (is_file(__DIR__ . '/' . $doc)) $phar->addFile(__DIR__ . '/' . $doc, $doc);
+}
+
 $fileCount = $phar->count();
 
 // Minimal stub

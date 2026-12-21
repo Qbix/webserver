@@ -268,10 +268,20 @@ class Q_WebServer_Cache
 	 * @param {array} $parsed Parsed request
 	 * @return {array|null} Response array or null on miss
 	 */
+	/** Control-plane diagnostics and credential-bearing requests must never reuse a shared cache. */
+	private static function privateRequest($parsed)
+	{
+		$path = $parsed['path'] ?? '';
+		$headers = $parsed['headers'] ?? array();
+		return preg_match('~^/Q/(?:panel(?:/|$)|api/|dashboard(?:/|$)|health$|metrics$|stats$|phpinfo$|cluster/status$|ws$)~D', $path)
+			|| isset($headers['authorization']) || isset($headers['x-panel-token'])
+			|| preg_match('/(?:^|;\s*)(?:__Host-Q_panel_session|Q_panel_session_dev|Q_panel_token)=/', $headers['cookie'] ?? '');
+	}
+
 	static function get($parsed)
 	{
 		if (!self::$enabled) return null;
-		if ($parsed['method'] !== 'GET') return null;
+		if ($parsed['method'] !== 'GET' || self::privateRequest($parsed)) return null;
 
 		// Skip cache if request has bypass cookies
 		if (self::hasSkipCookie($parsed['headers'])) return null;
@@ -365,7 +375,7 @@ class Q_WebServer_Cache
 	static function put($parsed, $response)
 	{
 		if (!self::$enabled) return;
-		if ($parsed['method'] !== 'GET') return;
+		if ($parsed['method'] !== 'GET' || self::privateRequest($parsed)) return;
 		if (($response['status'] ?? 200) !== 200) return;
 		if (self::hasSkipCookie($parsed['headers'])) return;
 

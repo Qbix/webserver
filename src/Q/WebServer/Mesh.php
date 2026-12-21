@@ -385,7 +385,7 @@ class Q_WebServer_Mesh
 			return "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
 		}
 		$parsed = Q_WebServer::parseRequest($httpRequest);
-		if (!empty($parsed['_malformed']) || !empty($parsed['_badMethod'])) {
+		if (!empty($parsed['_framingStatus']) || ($parsed['_consumed'] ?? -1) !== strlen($httpRequest)) {
 			return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
 		}
 		$parsed['headers']['x-peer-id'] = $from;
@@ -404,9 +404,7 @@ class Q_WebServer_Mesh
 		$out = "HTTP/1.1 $status " . self::reasonPhrase($status) . "\r\n";
 		foreach (($response['headers'] ?? array()) as $k => $v) {
 			if (strcasecmp($k, 'Content-Length') === 0) continue;
-			foreach ((array) $v as $one) {
-				$out .= "$k: $one\r\n";
-			}
+			$out .= Q_WebServer_Headers::headerLines($k,$v);
 		}
 		$out .= "Content-Length: " . strlen($body) . "\r\n\r\n" . $body;
 		return $out;

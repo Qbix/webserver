@@ -1470,6 +1470,7 @@ class Q_Request
  */
 class Q_PhpInputStream
 {
+	public $context; // PHP assigns the stream context when opening a wrapper.
 	static $data = '';
 	private $pos = 0;
 	private $path = '';
