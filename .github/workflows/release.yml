@@ -46,6 +46,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # ── Unix build dependencies ──────────────────────────
       - name: Install system build dependencies (Linux)
@@ -189,7 +191,14 @@ jobs:
         if: runner.os != 'Windows'
         env:
           SPC_SKIP_DOCTOR_CHECK_ITEMS: "pkg-config,musl-wrapper"
+          PKG_CONFIG: pkg-config
         run: |
+          # Ensure pkg-config is on PATH for spc build
+          for p in /usr/bin/pkg-config /usr/local/bin/pkg-config /opt/homebrew/bin/pkg-config; do
+            [ -x "$p" ] && export PKG_CONFIG="$p" && break
+          done
+          export PATH="/usr/local/bin:/usr/bin:/opt/homebrew/bin:$PATH"
+          echo "pkg-config at: $(which pkg-config 2>/dev/null || echo 'NOT FOUND')"
           ./spc build "${{ matrix.extensions }}" --build-cli --build-micro --with-libs=libjpeg,libwebp,freetype
 
       - name: Build static PHP CLI + phpmicro (Windows)
@@ -306,6 +315,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
