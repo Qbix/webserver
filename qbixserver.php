@@ -20,7 +20,7 @@
  *   --help           Print usage and exit
  */
 
-define('QBIX_SERVER_VERSION', '2.6.0');
+define('QBIX_SERVER_VERSION', '3.0.0');
 define('QBIX_SERVER_DIR', __DIR__);
 
 // ── OPcache for CLI ─────────────────────────────────
@@ -80,6 +80,7 @@ $opts = array(
 	'output'  => null,  // --output=FILE : output path for --pack
 	'gui'     => false, // --gui : mark packed binary as GUI (no console window)
 	'open'    => null,  // --open[=/path] : open browser when server is ready
+	'server'  => null,  // --server=web|smtp|xmpp : sibling server type (default: web)
 	'debug'   => false,
 );
 
@@ -88,7 +89,7 @@ $opts = array(
 {
 	$__valueOpts = array('root', 'app', 'host', 'port', 'https-port', 'socket', 'socket-mode', 'workers',
 		'config', 'preset', 'pid', 'sign', 'verify', 'key', 'key-id', 'signer', 'generate-key', 'policy',
-		'deploy', 'output', 'pack', 'm');
+		'deploy', 'output', 'pack', 'm', 'server');
 	$__argv = array();
 	for ($__i = 0; $__i < count($argv); $__i++) {
 		$__a = $argv[$__i];
@@ -135,6 +136,7 @@ foreach ($argv as $i => $arg) {
 		echo "  --output=FILE    Output path for --pack (default: ./myapp)\n";
 		echo "  --gui            With --pack: mark binary as GUI app (no console on Windows)\n";
 		echo "  --open[=/path]   Open browser when server is ready (default: /)\n";
+		echo "  --server=TYPE    Launch sibling server: web (default), smtp, xmpp\n";
 		echo "  --version        Print version\n";
 		echo "\nQuick start:\n";
 		echo "  mkdir -p web && echo '<?php echo \"Hello!\";' > web/index.php\n";
@@ -247,7 +249,9 @@ if ($opts['app']) {
 			. DIRECTORY_SEPARATOR . 'Q' . DIRECTORY_SEPARATOR;
 		spl_autoload_register(function ($className) use ($webserverOwnedClasses, $serverSrcDir) {
 			$ours = in_array($className, $webserverOwnedClasses, true)
-				|| strpos($className, 'Q_WebServer_') === 0;
+				|| strpos($className, 'Q_WebServer_') === 0
+				|| strpos($className, 'Q_WebSocket_') === 0
+				|| strpos($className, 'Q_Relay_') === 0;
 			if (!$ours) {
 				return; // let the Platform's autoloader handle everything else
 			}
@@ -869,6 +873,13 @@ if (Q_Config::get('Q', 'trust', 'enabled', false)) {
 	}
 }
 
+// The Platform emits headers and manages sessions through its own classes.
+// Rewriting its source would send session_*() calls to the compat emulation
+// and bypass its session handlers, so the transform is off under --app.
+if ($opts['app'] && !$opts['preset']) {
+	Q_Config::set('Q', 'compat', 'skipSourceCodeTransform', true);
+}
+
 // Initialize framework compatibility layer if enabled
 if (!Q_Config::get('Q', 'compat', 'skipSourceCodeTransform', false)) {
 	if (!class_exists('Q_WebServer_Compat', false)) {
@@ -1116,6 +1127,65 @@ if (is_file($certFile) && is_file($keyFile)) {
 	$httpsAvailable = true;
 }
 
+// ── Pre-startup autodetections ────────────────────────────────────────────
+// All are best-effort; failures are silent and never block startup.
+
+// 1. Git build info (branch + short hash) — no network, milliseconds
+$__gitHash   = '';
+$__gitBranch = '';
+if (PHP_OS_FAMILY !== 'Windows') {
+	$__gh = trim((string) @shell_exec('git -C ' . escapeshellarg(__DIR__) . ' rev-parse --short HEAD 2>/dev/null'));
+	$__gb = trim((string) @shell_exec('git -C ' . escapeshellarg(__DIR__) . ' rev-parse --abbrev-ref HEAD 2>/dev/null'));
+	if ($__gh && $__gh !== 'HEAD' && strlen($__gh) <= 12) {
+		$__gitHash   = $__gh;
+		$__gitBranch = ($__gb && $__gb !== 'HEAD') ? $__gb : '';
+	}
+}
+
+// 2. Duplicate instance check — warn if another qbixserver.php is already running
+$__selfPid  = getmypid();
+$__dupPids  = array();
+if (PHP_OS_FAMILY !== 'Windows') {
+	$__psOut = (string) @shell_exec('ps -eo pid,args 2>/dev/null');
+	$__scriptBase = basename($argv[0]);
+	foreach (preg_split('/\R/', $__psOut) as $__psLine) {
+		if (!preg_match('/^\s*(\d+)\s+(.+)$/', trim($__psLine), $__pm)) continue;
+		$__ppid = (int) $__pm[1];
+		if ($__ppid === $__selfPid) continue;
+		if (stripos($__pm[2], $__scriptBase) !== false && stripos($__pm[2], 'php') !== false) {
+			$__dupPids[] = $__ppid;
+		}
+	}
+}
+
+// 3. SSL cert expiry — only when HTTPS is configured
+$__certDays = null;
+if ($httpsAvailable && PHP_OS_FAMILY !== 'Windows') {
+	$__certOut = (string) @shell_exec('openssl x509 -enddate -noout -in ' . escapeshellarg($certFile) . ' 2>/dev/null');
+	if (preg_match('/notAfter=(.+)/i', $__certOut, $__cm)) {
+		$__exp = strtotime(trim($__cm[1]));
+		if ($__exp) $__certDays = (int) (($__exp - time()) / 86400);
+	}
+}
+
+// 4. OPcache status
+$__opcacheOff = !(bool) ini_get('opcache.enable');
+
+// 5. Firewall check — detect ufw blocking the HTTP port
+$__fwBlocked = false;
+$__fwHint    = '';
+if (PHP_OS_FAMILY === 'Linux') {
+	$__ufwOut = (string) @shell_exec('ufw status 2>/dev/null');
+	if (stripos($__ufwOut, 'Status: active') !== false) {
+		$__portStr = (string) $opts['port'];
+		// Port is allowed if it appears in an ALLOW line
+		$__fwBlocked = !preg_match('/\b' . preg_quote($__portStr, '/') . '(?:\/tcp)?\s+ALLOW/i', $__ufwOut);
+		if ($__fwBlocked) {
+			$__fwHint = "sudo ufw allow {$__portStr}/tcp";
+		}
+	}
+}
+
 fwrite(STDERR, "\n");
 
 // Auto-detect workers if not specified
@@ -1301,7 +1371,11 @@ if ($opts['workers'] > 0) {
 }
 
 $boxRows = array();
-$boxRows[] = "  Qbix Server v" . QBIX_SERVER_VERSION;
+$__verLabel = "  Qbix Server v" . QBIX_SERVER_VERSION;
+if ($__gitHash) {
+	$__verLabel .= $__gitBranch ? "  ({$__gitBranch}\xc2\xb7{$__gitHash})" : "  ({$__gitHash})";
+}
+$boxRows[] = $__verLabel;
 $boxRows[] = null;
 $httpLine = "  http://{$opts['host']}:{$opts['port']}";
 $boxRows[] = $httpLine;
@@ -1310,7 +1384,67 @@ if ($socketPath) {
 }
 if ($httpsAvailable) {
 	$httpsLine = "  https://{$opts['host']}:{$opts['https-port']}";
+	if ($__certDays !== null) {
+		$__certColor = $__certDays <= 7 ? "\033[1;31m" : ($__certDays <= 30 ? "\033[1;33m" : "\033[0;32m");
+		$__certReset = "\033[0m";
+		$httpsLine .= "  " . $__certColor . "(cert: {$__certDays}d)" . $__certReset;
+	}
 	$boxRows[] = $httpsLine;
+}
+
+// ── Detect LAN and public IPs so the user knows URLs beyond 127.0.0.1 ──
+$__lanIp = '';
+$__pubIp = '';
+
+if (PHP_OS_FAMILY === 'Linux') {
+	// ip route get: finds the source IP used for external traffic (no network request)
+	$__r = (string) @shell_exec('ip route get 8.8.8.8 2>/dev/null');
+	if (preg_match('/\bsrc\s+([\d.]+)/i', $__r, $__m)) {
+		$__lanIp = $__m[1];
+	}
+	if (!$__lanIp) {
+		// fallback: first non-loopback IPv4 from hostname -I
+		$__h = (string) @shell_exec('hostname -I 2>/dev/null');
+		foreach (preg_split('/\s+/', trim($__h)) as $__ip) {
+			if ($__ip && $__ip !== '127.0.0.1' && filter_var($__ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+				$__lanIp = $__ip;
+				break;
+			}
+		}
+	}
+} elseif (PHP_OS_FAMILY === 'Darwin') {
+	$__r = (string) @shell_exec('route get default 2>/dev/null');
+	if (preg_match('/interface:\s+(\S+)/i', $__r, $__m)) {
+		$__iface = $__m[1];
+		$__ifo = (string) @shell_exec('ipconfig getifaddr ' . escapeshellarg($__iface) . ' 2>/dev/null');
+		if (filter_var(trim($__ifo), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+			$__lanIp = trim($__ifo);
+		}
+	}
+}
+
+// Public IP: try cloud metadata first (0.5 s, works on AWS/GCP/DO), then ipify (1.5 s)
+$__pubIp = '';
+if (PHP_OS_FAMILY !== 'Windows') {
+	$__metaCtx = stream_context_create(array('http' => array('timeout' => 0.5)));
+	$__metaRaw = @file_get_contents('http://169.254.169.254/latest/meta-data/public-ipv4', false, $__metaCtx);
+	if ($__metaRaw && filter_var(trim($__metaRaw), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+		$__pubIp = trim($__metaRaw);
+	}
+}
+if (!$__pubIp) {
+	$__ipCtx = stream_context_create(array('http' => array('timeout' => 1.5)));
+	$__raw   = @file_get_contents('https://api.ipify.org', false, $__ipCtx);
+	if ($__raw && filter_var(trim($__raw), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+		$__pubIp = trim($__raw);
+	}
+}
+
+if ($__lanIp && $__lanIp !== '127.0.0.1' && $__lanIp !== $opts['host']) {
+	$boxRows[] = "  LAN:  http://{$__lanIp}:{$opts['port']}";
+}
+if ($__pubIp && $__pubIp !== $__lanIp && $__pubIp !== $opts['host']) {
+	$boxRows[] = "  Web:  http://{$__pubIp}:{$opts['port']}";
 }
 $rootLabel = $servingFromPhar ? 'web (phar)' : ($servingFromZip ? 'web (appended zip)' : basename($webDir));
 $boxRows[] = "  Root: " . $rootLabel;
@@ -1319,14 +1453,22 @@ if (!Q_Config::get('Q', 'compat', 'skipSourceCodeTransform', false)) {
 	$preset = $opts['preset'] ?: 'custom';
 	$boxRows[] = "  Compat: $preset (source transform active)";
 }
-$boxRows[] = "  PHP: " . ($opts['workers'] ? $opts['workers'] . ' workers' : 'in-process')
+$__phpLine = "  PHP: " . ($opts['workers'] ? $opts['workers'] . ' workers' : 'in-process')
 	. ' (' . (class_exists('Q_WebServer_Fork') ? Q_WebServer_Fork::method() : 'detecting...') . ')';
+if ($__opcacheOff) {
+	$__phpLine .= "  \033[1;33m(OPcache off — add opcache.enable=1 to php.ini)\033[0m";
+}
+$boxRows[] = $__phpLine;
 $nClasses = count(get_declared_classes());
 $nHandlers = property_exists('Q', 'preloadedHandlers') ? Q::$preloadedHandlers : 0;
 $preloadLabel = $nHandlers > 0
 	? "  Preloaded: {$nClasses} classes, {$nHandlers} handlers"
 	: "  Preloaded: {$nClasses} classes (handlers: lazy)";
 $boxRows[] = $preloadLabel;
+if ($__fwBlocked) {
+	$boxRows[] = "  \033[1;31m\xe2\x9a\xa0  Port {$opts['port']} may be blocked by firewall\033[0m";
+	$boxRows[] = "  \033[0;33mFix: {$__fwHint}\033[0m";
+}
 $boxRows[] = null;
 $evLoop = class_exists('Io\\Poll', false) ? 'epoll/kqueue (PHP 8.6 Io\\Poll)'
 	: (class_exists('Revolt\\EventLoop') ? 'Revolt' : 'stream_select');
@@ -1358,7 +1500,12 @@ foreach ($boxRows as $__r) {
 		: "  │" . $__r . str_repeat(' ', $W - $__w($__r)) . "│\n";
 }
 $__box .= "  └" . str_repeat('─', $W) . "┘\n";
+if ($__dupPids) {
+	$__dupList = implode(', ', $__dupPids);
+	fwrite(STDERR, "  \033[1;33m⚠  Another Qbix Server process detected (PID: {$__dupList})\033[0m\n\n");
+}
 fwrite(STDERR, $__box);
+$__startupBanner = $__box;
 unset($boxRows, $__box, $__r, $__w);
 fwrite(STDERR, "\n");
 
@@ -1406,6 +1553,36 @@ if (!$qbixMode) {
 	}
 }
 
+// --server=smtp|xmpp: launch a sibling server process and exit; never
+// reaches the WebServer start/run block below.
+if (!empty($opts['server']) && $opts['server'] !== 'web') {
+	switch ($opts['server']) {
+		case 'smtp':
+			$__smtpEntry = __DIR__ . '/src/Q/SmtpServer.php';
+			if (!is_file($__smtpEntry)) {
+				fwrite(STDERR, "SMTP server entry point not found: $__smtpEntry\n");
+				fwrite(STDERR, "(Ensure src/Q/SmtpServer.php is present in this build)\n");
+				exit(1);
+			}
+			require_once $__smtpEntry;
+			Q_SmtpServer::start();
+			exit(0);
+		case 'xmpp':
+			$__xmppEntry = __DIR__ . '/src/Q/XmppServer.php';
+			if (!is_file($__xmppEntry)) {
+				fwrite(STDERR, "XMPP server entry point not found: $__xmppEntry\n");
+				fwrite(STDERR, "(Ensure src/Q/XmppServer.php is present in this build)\n");
+				exit(1);
+			}
+			require_once $__xmppEntry;
+			Q_XmppServer::start();
+			exit(0);
+		default:
+			fwrite(STDERR, "Unknown --server type: {$opts['server']} (expected: web, smtp, xmpp)\n");
+			exit(1);
+	}
+}
+
 // Forked workers and the framework boot master unwind to here by throwing
 // Q_WebServer_Role, then run their loop from a file included at this level,
 // so the PHP they execute runs at global scope.
@@ -1422,14 +1599,72 @@ try {
 } catch (Q_WebServer_Role $__qbix_r) {
 	$__qbix_role = $__qbix_r;
 } catch (Exception $e) {
-	fwrite(STDERR, "Failed to start: " . $e->getMessage() . "\n");
+	$__errMsg  = $e->getMessage();
+	$__errCode = $e->getCode();
+	$__red     = "\033[1;31m";
+	$__yellow  = "\033[1;33m";
+	$__cyan    = "\033[0;36m";
+	$__rst     = "\033[0m";
+	$__script  = 'php ' . basename($argv[0]);
+
+	// Distinguish EACCES (privileged port, need root) from EADDRINUSE (port taken)
+	$__isPriv = $__errCode === 13
+		|| (bool) preg_match('/permission denied|operation not permitted|EACCES/i', $__errMsg);
+
+	$__isInUse = false;
 	$__po = __DIR__ . '/src/Q/WebServer/PortOwner.php';
 	if (is_file($__po)) {
 		require_once $__po;
-		if (Q_WebServer_PortOwner::isInUse($e->getMessage(), $e->getCode())) {
-			fwrite(STDERR, Q_WebServer_PortOwner::report((int) $opts['port'], 'php ' . basename($argv[0])));
+		$__isInUse = Q_WebServer_PortOwner::isInUse($__errMsg, $__errCode);
+	}
+
+	if ($__isPriv && !$__isInUse) {
+		fwrite(STDERR, "\n" . $__red . "  \xe2\x9c\x97 Cannot bind to port {$opts['port']}: Permission denied" . $__rst . "\n");
+		fwrite(STDERR, "  Port {$opts['port']} requires root or a capability grant.\n\n");
+		fwrite(STDERR, "  Options:\n");
+		fwrite(STDERR, $__yellow . "    sudo $__script\n" . $__rst);
+		fwrite(STDERR, $__yellow . "    sudo setcap 'cap_net_bind_service=+ep' " . PHP_BINARY . "\n" . $__rst);
+		fwrite(STDERR, $__yellow . "    $__script --port 8080\n" . $__rst);
+	} elseif ($__isInUse) {
+		fwrite(STDERR, "\n" . $__red . "  \xe2\x9c\x97 " . $__errMsg . $__rst . "\n");
+		if (is_file($__po)) {
+			fwrite(STDERR, Q_WebServer_PortOwner::report((int) $opts['port'], $__script));
+		}
+	} else {
+		fwrite(STDERR, $__red . "  \xe2\x9c\x97 Failed to start: " . $__errMsg . $__rst . "\n");
+	}
+
+	// Scan for a free port and offer to re-exec there
+	if ($__isPriv || $__isInUse) {
+		$__fr = __DIR__ . '/src/Q/WebServer/FirstRun.php';
+		if (is_file($__fr) && function_exists('pcntl_exec')
+			&& defined('STDIN') && function_exists('posix_isatty') && @posix_isatty(STDIN))
+		{
+			require_once $__fr;
+			$__free = Q_WebServer_FirstRun::findFreePort(8080);
+			if ($__free) {
+				fwrite(STDERR, "\n" . $__cyan . "  Port {$__free} is free." . $__rst . " Launch there instead? [Y/n] ");
+				$__ans = trim((string) fgets(STDIN));
+				if ($__ans === '' || strtolower($__ans[0]) === 'y') {
+					// Re-exec this script with --port <free>
+					$__newArgs = array();
+					$__skip    = false;
+					foreach ($argv as $__a) {
+						if ($__skip) { $__skip = false; continue; }
+						if ($__a === '--port' || $__a === '-p') { $__skip = true; continue; }
+						if (preg_match('/^--port=/', $__a)) continue;
+						$__newArgs[] = $__a;
+					}
+					$__newArgs[] = '--port';
+					$__newArgs[] = (string) $__free;
+					fwrite(STDERR, "  Relaunching on port {$__free}...\n\n");
+					pcntl_exec(PHP_BINARY, $__newArgs);
+					// If pcntl_exec returns, it failed — fall through to exit(1)
+				}
+			}
 		}
 	}
+
 	exit(1);
 }
 
@@ -1437,6 +1672,14 @@ try {
 // exits non-zero — a supervisor (Docker, systemd) can then restart us.
 // Without this, the process exits 0 and looks like a clean shutdown.
 if (!$__qbix_role) {
+	// First-run wizard: shown when the server starts with no domains configured
+	$__fr = __DIR__ . '/src/Q/WebServer/FirstRun.php';
+	if (is_file($__fr)) {
+		require_once $__fr;
+		Q_WebServer_FirstRun::$banner = $__startupBanner ?? '';
+		Q_WebServer_FirstRun::maybeRun((int) $opts['port'], $opts['host'], $__lanIp ?? '', $__pubIp ?? '');
+	}
+
 	try {
 		Q_WebServer::run();
 	} catch (Q_WebServer_Role $__qbix_r) {

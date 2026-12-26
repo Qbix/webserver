@@ -15,6 +15,25 @@
  */
 class Q_WebServer_State
 {
+	/**
+	 * End the request's session, in any process that will serve another one.
+	 * The snapshot skips superglobals and cannot reach ext/session, so both
+	 * $_SESSION and the session id would otherwise pass to the next visitor.
+	 * Call after shutdown callbacks and the compat session have been closed.
+	 * @method resetSession
+	 * @static
+	 */
+	static function resetSession()
+	{
+		if (session_status() === PHP_SESSION_ACTIVE) {
+			@session_write_close();
+		}
+		unset($_SESSION);
+		if (session_status() === PHP_SESSION_NONE) {
+			@session_id('');
+		}
+	}
+
 	protected static $savedInput = null;
 	protected static $headers = array();
 	protected static $code = 200;

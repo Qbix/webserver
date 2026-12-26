@@ -118,11 +118,6 @@ class Q_WebServer_Pool
 	 */
 	static function encodeRequest($parsed, $scriptPath)
 	{
-		$origin=Q_WebServer_Proxy::requestOrigin($parsed);
-		$scheme=$parsed['_scheme'] ?? 'http';
-		$port=$origin ? parse_url($origin, PHP_URL_PORT) : null;
-		$host=$origin ? parse_url($origin, PHP_URL_HOST) : 'localhost';
-
 		$msg = json_encode(array(
 			'method'         => $parsed['method'],
 			'uri'            => $parsed['uri'],
@@ -131,15 +126,12 @@ class Q_WebServer_Pool
 			'headers'        => $parsed['headers'],
 			'rawHeaders'     => $parsed['rawHeaders'] ?? array(),
 			'body'           => $parsed['body'],
+			'pathInfo'       => $parsed['_pathInfo'] ?? '',
 			'scriptFilename' => $scriptPath,
 			'scriptName'     => self::scriptName($scriptPath),
 			'documentRoot'   => rtrim(Q_WebServer::$rootDir ?? '', '/\\'),
-			'serverName'     => $host,
-			'serverPort'     => (string)($port ?? ($scheme==='https'?443:80)),
-			'remoteAddr'     => $parsed['_remoteAddr'] ?? '127.0.0.1',
-			'remotePort'     => $parsed['_remotePort'] ?? 0,
-			'httpVersion'    => $parsed['httpVersion'] ?? '1.1',
-			'https'          => $scheme==='https'
+			'serverPort'     => (string)($_SERVER['SERVER_PORT'] ?? '8080'),
+			'remoteAddr'     => '127.0.0.1'
 		));
 		return pack('N', strlen($msg)) . $msg;
 	}
@@ -150,6 +142,9 @@ class Q_WebServer_Pool
 	 */
 	function __construct($size = null)
 	{
+		// Loaded before forking: workers need it to collect headers and reset
+		// sessions, and the Platform only routes to it if the class exists.
+		require_once __DIR__ . '/State.php';
 		// Load Fork abstraction (pcntl on Unix, FFI+dll on Windows)
 		$forkFile = dirname(__DIR__) . '/WebServer/Fork.php';
 		if (!class_exists('Q_WebServer_Fork', false) && is_file($forkFile)) {
@@ -403,17 +398,8 @@ class Q_WebServer_Pool
 			Q_WebServer_Compat::init();
 		}
 
-		// Static properties: the snapshot captures the clean state the parent
-    // had after preloading. restoreStatics() resets them via
-    // ReflectionProperty::setValue — 0.05ms, vs 8ms for fork.
-		if (class_exists('Q_WebServer_Snapshot', false)) {
-			// Auto-introspect: scripts may declare new classes (e.g. inline
-			// class definitions). These weren't in the original snapshot
-			// because they didn't exist at preload time. Detect and add them
-			// so their statics get reset on subsequent requests.
-			Q_WebServer_Snapshot::updateNewClasses();
-			Q_WebServer_Snapshot::restoreStatics();
-		}
+		// Saving the session runs application code, so do it before restoring statics
+		Q_WebServer_State::resetSession();
 
 		// Global variables: restore to clean state between requests.
 		// Boot workers use the Snapshot's global restore — this preserves
@@ -438,6 +424,8 @@ class Q_WebServer_Pool
 		// Output buffers: non-removable buffer in executeScript, read via ob_get_contents.
 		// Error state: clear it.
 		error_clear_last();
+		// A status set by http_response_code() would otherwise stick to this worker.
+		http_response_code(200);
 
 		// Response headers: clear Q_WebServer_State's accumulated headers
 		// and any native header() calls from the previous request.
@@ -466,6 +454,19 @@ class Q_WebServer_Pool
 					}
 				}
 			} catch (\Throwable $e) { /* no DB configured — that's fine */ }
+		}
+
+		// Last, so nothing run during this reset can fill them again.
+		// Static properties: the snapshot captures the clean state the parent
+    // had after preloading. restoreStatics() resets them via
+    // ReflectionProperty::setValue — 0.05ms, vs 8ms for fork.
+		if (class_exists('Q_WebServer_Snapshot', false)) {
+			// Auto-introspect: scripts may declare new classes (e.g. inline
+			// class definitions). These weren't in the original snapshot
+			// because they didn't exist at preload time. Detect and add them
+			// so their statics get reset on subsequent requests.
+			Q_WebServer_Snapshot::updateNewClasses();
+			Q_WebServer_Snapshot::restoreStatics();
 		}
 	}
 
@@ -569,8 +570,15 @@ class Q_WebServer_Pool
 		$_SERVER['QUERY_STRING'] = $req['query'] ?? '';
 		$_SERVER['SCRIPT_FILENAME'] = $req['scriptFilename'];
 		$_SERVER['SCRIPT_NAME'] = $req['scriptName'] ?? '/index.php';
-		$_SERVER['PHP_SELF'] = $req['scriptName'] ?? '/index.php';
 		$_SERVER['DOCUMENT_ROOT'] = $req['documentRoot'] ?? '';
+		// PATH_INFO: passed when the URL has extra path after the script name
+		// e.g. /script.php/extra/path → PATH_INFO = /extra/path
+		$_pathInfo = $req['pathInfo'] ?? '';
+		$_SERVER['PATH_INFO'] = $_pathInfo;
+		$_SERVER['PHP_SELF'] = ($req['scriptName'] ?? '/index.php') . $_pathInfo;
+		$_SERVER['PATH_TRANSLATED'] = $_pathInfo
+			? (rtrim($req['documentRoot'] ?? '', '/') . $_pathInfo)
+			: ($req['scriptFilename'] ?? '');
 
 		// Match mod_php / PHP-FPM: set cwd to the script's directory so
 		// relative paths (template caches, require's) resolve beside it.
@@ -579,13 +587,12 @@ class Q_WebServer_Pool
 			chdir($scriptDir);
 		}
 
-		$_SERVER['SERVER_NAME'] = $req['serverName'] ?? 'localhost';
+		$_SERVER['SERVER_NAME'] = $req['headers']['host'] ?? 'localhost';
 		$_SERVER['SERVER_PORT'] = $req['serverPort'] ?? '8080';
 		$_SERVER['REMOTE_ADDR'] = $req['remoteAddr'] ?? '127.0.0.1';
-		$_SERVER['REMOTE_PORT'] = $req['remotePort'] ?? 0;
 		$_SERVER['SERVER_SOFTWARE'] = 'QbixServer/' . (defined('QBIX_SERVER_VERSION') ? QBIX_SERVER_VERSION : '1.0');
 		$_SERVER['GATEWAY_INTERFACE'] = 'CGI/1.1';
-		$_SERVER['SERVER_PROTOCOL'] = 'HTTP/' . ($req['httpVersion'] ?? '1.1');
+		$_SERVER['SERVER_PROTOCOL'] = 'HTTP/1.1';
 
 		foreach ($req['headers'] as $k => $v) {
 			$_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $k))] = $v;
@@ -596,7 +603,8 @@ class Q_WebServer_Pool
 			$_SERVER['CONTENT_LENGTH'] = $req['headers']['content-length'];
 
 		// REQUEST_SCHEME / HTTPS from proxy headers or direct
-		if ($req['https'] ?? false) {
+		$proto = $req['headers']['x-forwarded-proto'] ?? '';
+		if (strtolower($proto) === 'https' || ($req['https'] ?? false)) {
 			$_SERVER['HTTPS'] = 'on';
 			$_SERVER['REQUEST_SCHEME'] = 'https';
 		} else {
@@ -869,6 +877,10 @@ class Q_WebServer_Pool
 		$this->workerClients[$index] = $client;
 		$this->workerBuffers[$index] = '';
 		$this->workerRequestHeaders[$index] = $parsed['headers'];
+		// Pass method to processResponse so it can strip the body for HEAD
+		$this->workerRequestHeaders[$index]['_method'] = $parsed['method'] ?? 'GET';
+		// Pass keep-alive flag for connection management
+		$this->workerRequestHeaders[$index]['_keepAlive'] = $parsed['headers']['_keepAlive'] ?? false;
 		// In octane mode, the watcher was cancelled after the previous
 		// response to prevent stream_select from firing endlessly on the
 		// idle socket. Create a fresh one-shot watcher for this dispatch.
@@ -1308,7 +1320,6 @@ class Q_WebServer_Pool
  */
 class Q_WebServer_PhpInputStream
 {
-	public $context; // Assigned by PHP when opening a stream wrapper.
 	protected $data = '';
 	protected $pos = 0;
 	protected $path = '';

@@ -1,38 +1,114 @@
-# Qbix Server 2.6.0 — Security and reliability backports
+# Qbix Server 3.0
 
-This minor release fixes shared server bugs without importing SafeServer-only
-features. The version follows the upstream v2.5.0 tag (the previous runtime
-version string was stale).
+## Session isolation — 2026-12-26
 
-### Security and reliability fixes
+Session data from one visitor no longer leaks to the next request in persistent-worker and `--workers=0` modes. The fix addresses three vectors:
 
-- Use one bounded HTTP request-framing parser for socket readiness, parsing,
-  pipelining and mesh dispatch. Handle bodies independently of the HTTP method,
-  preserve valid chunked transfers, reject ambiguous or malformed framing, and
-  enforce request size limits.
-- Serve a minimal setup/login page until the owner authenticates. Move password
-  and session state into a private locked file, migrate existing credentials,
-  store session digests, persist login throttling and revoke sessions on logout
-  or password change (other sessions). Browser credentials use HttpOnly same-origin cookies.
-- Authenticate dashboard, statistics, metrics, PHP information and cluster
-  diagnostics. Keep public health checks lightweight. Monitor with a bearer
-  header rather than a URL token; restrict dashboard WebSocket subscriptions.
-- Validate proxy IP/CIDR and origin handling, WebSocket handshakes and client
-  frames; bound WebSocket connections, frame rates and idle time.
-- Keep opt-in application file browsing inside the selected application,
-  including symlink and sibling-directory boundary checks.
-- Sanitize response headers, preserve repeated cookies, correct HEAD handling
-  for worker responses, correct worker SERVER_PORT, REMOTE_ADDR and HTTPS metadata, and remove PHP stream-wrapper context deprecations.
-- Stop shipping generated mesh identity material; ignore generated runtime
-  data. Rotate any previously distributed key that was deployed.
-- Rebuild the PHP PHAR from the updated sources, including the license and
-  release notes.
+**`$_SESSION` and session ID carry-over.** A new `Q_WebServer_State::resetSession()` method closes any active session, unsets `$_SESSION`, and clears the session ID between requests. Called in `Pool::resetBetweenRequests()` before restoring static properties, and in `WebServer.php` after `ob_get_clean()` / `header_remove()` on both the fork-failed and normal dispatch paths.
 
-### Upgrade notes
+**`http_response_code()` carry-over.** A status code set by one request (e.g. `http_response_code(412)`) persisted into the next worker cycle. `http_response_code(200)` is now called during reset.
 
-Review [the upgrade guide](docs/security-upgrade.md) for session migration,
-reverse-proxy configuration, HTTPS, monitoring credentials and WebSocket
-compatibility. Existing application features and the MIT license are retained.
+**Static properties filled during session save.** Application code in a custom `SessionHandler::write()` could fill static caches during the save. The snapshot's `restoreStatics()` now runs last in the reset sequence (after the session save), so any statics populated during the save are cleaned before the next request.
+
+**Source-transform bypass for `--app` mode.** When running with `--app` (Qbix Platform), the compat source rewriter is now skipped. The Platform manages sessions through its own classes; rewriting its source would redirect `session_*()` calls to the compat emulation and bypass the Platform's session handlers.
+
+A regression test (`tests/session-isolation.sh`) verifies all four modes: persistent workers, `--workers=0`, fork-per-request, and native sessions with `skipSourceCodeTransform`.
+
+## Branch isolation and security
+
+Branches now carry kernel-enforced isolation between the branch worker and the trunk filesystem. Each branch is assigned a dedicated Unix UID from the configured range (`Q.webserver.sandbox.uidBase`, default 60000). After fork, the worker calls `posix_setgid` then `posix_setuid` to drop to that UID before any application code runs. Because the trunk files are owned by the server's own user (typically UID 1000) and are not world-writable, a branch worker that escapes the PHP-level sandbox — via a native C extension, FFI, or a subprocess — hits a kernel permission denial rather than a silent write to the live trunk. The PHP-level sandbox (open_basedir, Compat stream wrapper) remains in place as a first line, with UID isolation as the backstop.
+
+Running as root is not required. Grant just the two capabilities the server needs:
+
+```
+setcap cap_setuid,cap_setgid+eip /path/to/qbixserver-linux-x86_64
+```
+
+`detectCapabilities()` now reads `/proc/self/status` and checks the effective capability bitmask (CAP_SETUID bit 7, CAP_SETGID bit 6) in addition to checking for root. On macOS and BSD, where `/proc` is absent or optional, root is still needed for UID isolation; the check skips silently and the PHP-level sandbox is used alone.
+
+If `posix_setgid` or `posix_setuid` fail at request time despite the startup detection succeeding (a race, a kernel policy, a container restriction), the worker falls back to the PHP-level sandbox, clears the `$canSetuid` flag so it does not retry, and logs a warning naming the failed syscall and errno. When a branch is created on a server without either root or the capabilities, the server logs a clear advisory explaining that only the PHP-level sandbox is active and showing the `setcap` command that would enable UID isolation.
+
+The Domains tab shows a TLS badge on branch subdomains: green when the branch has its own certificate, yellow when it inherits the wildcard from the main domain, and red when TLS is not configured.
+
+## File manager 3.0
+
+The built-in file manager (`/Q/files/`) moves from a plain directory listing to a two-mode browser with rich selection, bulk actions, media preview, and a secure capability model.
+
+A gallery mode sits alongside the original list view. Toggle between the two with the grid icon in the toolbar; the choice persists across page loads. Gallery mode renders a responsive thumbnail grid using the server's image resize endpoint (`?w=240`), which serves AVIF or WebP depending on browser support. Images not yet in the cache are served at their original size on the first load and cached from then on. Non-image files get a large file-type icon in the same grid slot so the layout stays uniform.
+
+Clicking any image thumbnail opens a lightbox: full-viewport, dimmed background, keyboard navigation (← / → through the folder, Escape to close), swipe gestures on touch. A caption bar shows the filename and two download buttons — the original file and a converted copy at a chosen format and resolution.
+
+Multi-select works in both modes. In gallery mode a checkbox appears on each thumbnail on hover, always visible on touch screens. In list mode a checkbox column sits at the left of every row, hidden until you hover or select. Selecting any item reveals a floating selection bar at the bottom of the page with a count and action buttons. The selection carries across both views.
+
+The selection bar in gallery mode offers a bulk-download action: choose a target format (original, JPEG, PNG, WebP, AVIF) and a longest-edge size (original, 2048, 1024, 512), and the server packages the converted images into a ZIP the browser downloads. A mix of images and other files restricts the format and size controls to the image subset. In list mode the bar shows Move and Delete.
+
+Uploading a ZIP archive triggers a one-time prompt: keep the archive as-is, or extract it into the current folder. The extraction happens on the server and the view refreshes. The prompt appears only on a fresh drop of an archive; a second upload of the same name never re-prompts.
+
+Bulk Move opens a folder-picker dialog rather than a text field. The picker starts at the current directory, lists only subdirectories, and has breadcrumb navigation. The same picker is used by the right-click context menu. Bulk Delete asks for a typed confirmation and reports errors per item without stopping the rest.
+
+The context-menu rename action called `.rsplit()`, a Python method that does not exist in JavaScript. The rename dialog now derives the parent directory with `lastIndexOf`.
+
+**PATCH-based diff sync.** File metadata updates use a JSON Patch payload so a rename or tag change does not retransmit the file content.
+
+**5-tier permission model.** Files are classified into five tiers by extension: styles → markup → script → config → code. Each tier has an independent allow/deny policy enforced at upload and serve time. PHP writes are blocked at every tier regardless of policy. `denyPaths` is enforced in the Manage IDE API so path traversal through the management interface is not possible.
+
+**JWT capability tokens.** Read, write, and delete operations against `/Q/files/` require a signed capability token scoped to a path prefix. The token is issued by the server on authenticated request and validated on every mutating operation. A test suite (`tests/test_files_security.sh`) covers auth bypass, path traversal, tombstone race, and bulk operations.
+
+## Messaging relay
+
+Qbix Server now handles inbound and outbound email, XMPP, and generic webhook relay without any external daemon.
+
+**Inbound SMTP.** The server can accept email directly on port 2525 (configurable via `Q.smtpserver.port`). The listener runs inside the same `Q_Evented` stream_select loop as the HTTP server — no separate process. STARTTLS is supported when a cert and key are configured under `Q.smtpserver.tls`. When a message arrives the server parses the full RFC 2822 envelope (from, to, cc, subject, plain text, HTML, attachments, messageId, inReplyTo, references, remote address) and fires `Q::event('Q/relay/email/incoming', $params)` so app code handles it. Run the SMTP listener alone with `--server=smtp`; it boots the same app as the HTTP server and uses the same config.
+
+**Outbound SMTP.** `Q_Relay_SmtpClient::send()` delivers email through any SMTP relay (default 127.0.0.1:587, STARTTLS). Auth is optional — omit user/pass for an unauthenticated local relay. DKIM signing is built in: provide a PEM private key (RSA or Ed25519), selector, and domain under `Q.smtpserver.dkim` and every outbound message is signed before delivery. The file manager uses it for slug-hit notifications; it is also available directly to any PHP or SafeScript handler.
+
+**XMPP component.** `Q_WebServer_Xmpp` implements XEP-0114 (the XMPP component protocol). Point it at an ejabberd, Prosody, or OpenFire server and the Qbix app handles all stanzas for a subdomain (e.g. `relay.example.com`) without running a full XMPP server. Set `Q.xmppserver.listen = true` to accept client connections directly instead. The XMPP event loop runs inside the same Q_Evented loop as HTTP.
+
+**Webhook receiver.** `GET` or `POST /Q/relay/hook/{platform}` accepts inbound webhooks. Each platform adapter supplies a `verify()` method that authenticates the request (Stripe signature, GitHub `X-Hub-Signature-256`, etc.); the route fires the appropriate app event on success and returns the platform's expected acknowledgment. `POST /Q/relay/push` is an HMAC-authenticated internal push: the sender includes `X-Relay-Signature` (hex HMAC-SHA256 of `timestamp + "." + body`), `X-Relay-Timestamp` (must be within five minutes), and a per-sender secret. Each signature is accepted exactly once, so replay attacks are blocked at the route.
+
+**Relay rooms.** `Q_WebServer_RelayRoom` is a WebSocket room handler for upstream relay rooms — IRC channels, Slack-style rooms, or any stream of messages from a remote service. Clients connect over WebSocket and send `{type: "message", body: "…"}` frames; the server fans them out, keeps a configurable backlog (default 50 messages), enforces a per-client rate limit, and rejects bodies over `maxBody` bytes (default 4000). Anonymous access is off by default (`allowAnonymous: false`). New joiners receive the backlog as a `relay/history` event so they catch up without a separate API call.
+
+Source files: `src/Q/SmtpServer.php`, `src/Q/WebServer/Smtp.php`, `src/Q/WebServer/Xmpp.php`, `src/Q/Relay/SmtpClient.php`.
+
+## First-run wizard
+
+New installations now launch an interactive terminal wizard instead of silently dropping to a port. `Q_WebServer_FirstRun::maybeRun()` fires when no domains are configured and the process has a TTY. It detects the LAN and public IP, presents them as ready-to-use URLs, and offers three paths: open the browser now (O), claim a domain with nginx/caddy/apache (C), or skip (S). Each path is a full screen-replacement TUI driven by single-key input; Ctrl+C is preserved throughout via `stty -icanon -echo` without `-isig`.
+
+The claim flow walks through server detection, config generation, sudo application, and cert provisioning in one pass. It writes the reverse-proxy block, symlinks it into sites-enabled, tests the config, and reloads the server — all from the terminal, with no manual editing.
+
+## Smart startup diagnostics
+
+The startup box now reports what the server found about its own environment:
+
+- **Git build info.** The version line shows `v3.0  (main·443e332)` when running from a git working tree, so a crash report or screenshot identifies the exact build.
+- **SSL cert expiry.** The HTTPS line appends `(cert: 87d)` in green, yellow (≤30 days), or red (≤7 days).
+- **OPcache status.** The PHP line warns in yellow when `opcache.enable=0`, since running without OPcache has a measurable throughput cost.
+- **Firewall check.** On Linux, if `ufw` is active and the HTTP port is not in its ALLOW rules, a red warning row names the exact `ufw allow` command.
+- **Duplicate instance.** If another `qbixserver.php` PID is detected via `ps`, a yellow warning appears before the box.
+- **IP detection.** LAN IP from `ip route get 8.8.8.8` (Linux) or `ipconfig getifaddr` (macOS); public IP from the cloud metadata endpoint (`169.254.169.254`, 0.5 s) before falling back to `api.ipify.org` (1.5 s), so cloud VMs get their external IP without an outbound request.
+- **Port errors.** EACCES (privileged port) and EADDRINUSE (port taken) are now distinguished with colored output. On EADDRINUSE, `Q_WebServer_PortOwner::report()` names the process holding the port. On EACCES, `pcntl_exec` relaunches with a free port above 1024.
+
+## SafeScript integration
+
+SafeScript — a safe computational subset of JavaScript — is now bundled as a first-class runtime.
+
+`Q_WebServer_SafeScript` dispatches server-side `.safe` file execution. The `src/vendor/safescript-php` submodule provides the PHP evaluator. Browser-side, `web/js/safescript/safescript.min.js` lets clients evaluate SafeScript locally before submitting results.
+
+A working demo app (`demo/`) uses SafeScript for all untrusted-code execution — form logic, computed fields, and server-side rule enforcement — with neither `eval` nor a subprocess.
+
+## Control panel
+
+The panel gains two new tabs and AI launch buttons on every app card.
+
+**Analytics tab.** Request counts, error rates, and top paths displayed as a time-series. Data comes from the same in-process metrics store as `/Q/health`.
+
+**Collaborate tab.** Lists the team members with access to this server instance and their role (admin, developer, viewer).
+
+**Open with Claude / ChatGPT.** Each app card shows AI launch buttons that deep-link to the app's MCP endpoint, pre-loaded in the AI assistant's context window.
+
+## Domain claiming
+
+The panel's Domains tab can now detect unclaimed domains (DNS pointing at this server's IP, no reverse-proxy config present) and provision them in one click. `apiDomainClaimDetect` probes DNS and returns the list of claimable names. `apiDomainClaimApply` generates an nginx, caddy, or apache config block, writes it, and reloads the web server via sudo. The same flow is available from the first-run wizard.
 
 ---
 
@@ -242,4 +318,4 @@ A root folder with no index file returned an internal error (HTTP 500) when it w
 
 The startup certificate skip now covers every domain in the panel's own config (Add, Enable and the app dropdown all write there), not only ones tagged as added by the panel, whenever the server is not serving HTTPS itself. A request that arrives with a CDN's own headers (Cloudflare's `cf-ray` and the like) is also remembered on the domain as `cdn`, in memory and in the panel config; startup then never requests a certificate for it, and the Domains tab shows "Behind Cloudflare" in place of "no cert" (3.2).
 
-Workers: Uptime showed "NaNm" because the panel passed the dashboard's formatted string ("2h 3m") to a function that expects seconds. It now passes seconds..
+Workers: Uptime showed "NaNm" because the panel passed the dashboard's formatted string ("2h 3m") to a function that expects seconds. It now passes seconds.
