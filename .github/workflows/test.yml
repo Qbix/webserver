@@ -61,6 +61,9 @@ jobs:
       - name: Idle worker survival
         run: bash tests/idle-worker.sh
 
+      - name: Session isolation
+        run: bash tests/session-isolation.sh
+
       - name: End-to-end probe (standalone only)
         run: bash tests/run-probe.sh
         continue-on-error: true
@@ -79,7 +82,10 @@ jobs:
           coverage: none
 
       - name: Install php-cgi
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq php8.3-cgi
+        run: |
+          PKG="php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-cgi"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "$PKG" || sudo apt-get install -y -qq php-cgi
 
       - name: CGI carveout suite
         run: bash tests/run-cgi.sh

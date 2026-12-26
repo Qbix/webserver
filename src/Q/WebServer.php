@@ -182,7 +182,9 @@ class Q_WebServer
 			throw new Exception("Invalid document root: $dir");
 		}
 		self::$rootDir = rtrim(str_replace(array('/','\\'), DS, $root), DS) . DS;
-		Q_WebSocket_Tenant::$defaultRoot = self::$rootDir;
+		if (class_exists('Q_WebSocket_Tenant', true)) {
+			Q_WebSocket_Tenant::$defaultRoot = self::$rootDir;
+		}
 		self::$serverDir = defined('QBIX_SERVER_DIR') ? QBIX_SERVER_DIR : dirname(__DIR__, 2);
 		self::$host = $host;
 		self::$port = $port;
