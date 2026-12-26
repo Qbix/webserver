@@ -193,12 +193,20 @@ jobs:
           SPC_SKIP_DOCTOR_CHECK_ITEMS: "pkg-config,musl-wrapper"
           PKG_CONFIG: pkg-config
         run: |
-          # Ensure pkg-config is on PATH for spc build
-          for p in /usr/bin/pkg-config /usr/local/bin/pkg-config /opt/homebrew/bin/pkg-config; do
-            [ -x "$p" ] && export PKG_CONFIG="$p" && break
-          done
-          export PATH="/usr/local/bin:/usr/bin:/opt/homebrew/bin:$PATH"
-          echo "pkg-config at: $(which pkg-config 2>/dev/null || echo 'NOT FOUND')"
+          # spc v2.8.6 ignores SPC_SKIP_DOCTOR_CHECK_ITEMS for its own
+          # pkg-config lookup. Force it onto every PATH spc might search.
+          PKG_REAL="$(command -v pkg-config 2>/dev/null || command -v pkgconf 2>/dev/null || true)"
+          if [ -z "$PKG_REAL" ]; then
+            echo "::warning::pkg-config not found, installing..."
+            sudo apt-get install -y -qq pkg-config 2>/dev/null || brew install pkg-config 2>/dev/null || true
+            PKG_REAL="$(command -v pkg-config 2>/dev/null || true)"
+          fi
+          if [ -n "$PKG_REAL" ]; then
+            echo "pkg-config found at: $PKG_REAL"
+            ln -sf "$PKG_REAL" ./pkg-config 2>/dev/null || true
+            export PATH="$(pwd):/usr/local/bin:/usr/bin:/opt/homebrew/bin:$PATH"
+            export PKG_CONFIG="$PKG_REAL"
+          fi
           ./spc build "${{ matrix.extensions }}" --build-cli --build-micro --with-libs=libjpeg,libwebp,freetype
 
       - name: Build static PHP CLI + phpmicro (Windows)

@@ -96,6 +96,9 @@ class Q_WebServer
 	static $pool = null;
 	/** @property $rootDir Document root with trailing DS */
 	public static $rootDir;
+
+	/** @property $currentHostConfig Virtual host config for the current request */
+	static $currentHostConfig = null;
 	public static $serverDir;
 	/** @property $host Bound host */
 	public static $host;
@@ -109,8 +112,6 @@ class Q_WebServer
 	private static $udsWatcher = null;
 	/** @property $onRequest Logging callback(method, uri, status, ms) */
 	static $onRequest = null;
-	/** @property $currentHostConfig Virtual host config for the current request */
-	static $currentHostConfig = null;
 
 	// ── Lifecycle ────────────────────────────────────────
 
@@ -182,9 +183,6 @@ class Q_WebServer
 			throw new Exception("Invalid document root: $dir");
 		}
 		self::$rootDir = rtrim(str_replace(array('/','\\'), DS, $root), DS) . DS;
-		if (class_exists('Q_WebSocket_Tenant', true)) {
-			Q_WebSocket_Tenant::$defaultRoot = self::$rootDir;
-		}
 		self::$serverDir = defined('QBIX_SERVER_DIR') ? QBIX_SERVER_DIR : dirname(__DIR__, 2);
 		self::$host = $host;
 		self::$port = $port;
@@ -193,27 +191,6 @@ class Q_WebServer
 		Q_WebServer_Dashboard::init();
 		Q_WebServer_Log::init();
 		Q_WebServer_LogRotate::boot();
-		try { Q_WebSocket_Wake::boot(); } catch (Throwable $e) { error_log('[wake] could not start: ' . $e->getMessage()); }
-
-		// Initialize text/i18n system for server-generated pages
-		Q_Text::init(array(dirname(__DIR__)));
-
-		// ── M-of-N code verification ──
-		// Verify that all PHP files under the app directory are covered by
-		// enough auditor signatures in the sidecar file. In strict mode
-		// (default), refuse to start if verification fails.
-		if (class_exists('Q_WebServer_CodeVerifier', false)
-			|| is_file(__DIR__ . '/WebServer/CodeVerifier.php')
-		) {
-			if (!class_exists('Q_WebServer_CodeVerifier', false)) {
-				require_once __DIR__ . '/WebServer/CodeVerifier.php';
-			}
-			$cvOk = Q_WebServer_CodeVerifier::init();
-			if (!$cvOk) {
-				fwrite(STDERR, "  Code verification failed — exiting.\n");
-				exit(1);
-			}
-		}
 
 		if ($ext = Q_Config::get('Q', 'webserver', 'extensions', null)) {
 			self::$allowedExtensions = $ext;
@@ -232,45 +209,6 @@ class Q_WebServer
 		self::$fileUploads = (bool) Q_Config::get(
 			'Q', 'webserver', 'fileUploads', ini_get('file_uploads') !== '0'
 		);
-
-		// ── Sandbox capability detection ─────────────────────
-		require_once __DIR__ . '/WebServer/Sandbox.php';
-		Q_WebServer_Sandbox::detectCapabilities();
-
-		// ── SafePHP: capability sandbox for PHP source ──────────
-		// Seals the server's own code as trusted (parent process, before any
-		// worker forks). Which hosts are sandboxed is set per host under
-		// sandbox.safephp; nothing changes for a host without it.
-		// "caja" was the early name of this key and is still read.
-		$safephpKey = Q_Config::get('Q', 'webserver', 'safephp', 'enabled', false) ? 'safephp' : 'caja';
-		if (Q_Config::get('Q', 'webserver', $safephpKey, 'enabled', false)) {
-			$safephpSeal = array(dirname(__DIR__));
-			if (defined('Q_DIR')) $safephpSeal[] = Q_DIR;
-			foreach ((array) Q_Config::get('Q', 'webserver', $safephpKey, 'seal', array()) as $d) {
-				$safephpSeal[] = $d;
-			}
-			$safephpPhar = class_exists('Phar', false) ? \Phar::running(false) : '';
-			$safephpCache = Q_Config::get('Q', 'webserver', $safephpKey, 'cacheDir', qbix_data_path('local/safephp-cache'));
-			$safephpSealed = Q_WebServer_SafePHP::boot(array(
-				'seal' => $safephpSeal,
-				'phar' => $safephpPhar ?: null,
-				'cacheDir' => $safephpCache,
-			));
-			error_log("SafePHP: $safephpSealed trusted files sealed");
-		}
-
-		// ── Branch system initialisation ─────────────────────
-		// Also when branches already exist, since the control panel makes them without the setting
-		$branchesOn = Q_Config::get('Q', 'webserver', 'branches', 'enabled', false);
-		if (!$branchesOn) {
-			require_once __DIR__ . '/WebServer/Branch.php';
-			$branchesOn = is_file(Q_WebServer_Branch::dataPath(Q_Config::get('Q', 'webserver', 'branches', 'stateFile', 'data/branches.json')))
-				|| is_dir(Q_WebServer_Branch::dataPath(Q_Config::get('Q', 'webserver', 'branches', 'dir', 'data/branches')));
-		}
-		if ($branchesOn) {
-			require_once __DIR__ . '/WebServer/Branch.php';
-			Q_WebServer_Branch::init();
-		}
 
 		// File response cache config
 		self::$fileCacheMaxSize = Q_Config::get('Q', 'webserver', 'fileCache', 'maxSize', 67108864);
@@ -395,8 +333,12 @@ class Q_WebServer
 				// server starting; the result arrives in the callback below.
 				$startHost = $host;
 				$startHttpsPort = $httpsPort;
+				// A certificate that cannot be had must never stop the server: whatever goes wrong
+				// here, even a thrown exception, is logged and recorded for the panel, and that is all.
+				try {
 				Q_WebServer_Acme::provisionAsync($allDomains, $certDir, $acmeEmail, $acmeStaging,
 					function ($result) use ($domainName, $alts, $startHost, $startHttpsPort) {
+					try {
 					if (!empty($result['success'])) {
 						fwrite(STDERR, "  [ACME] ✓ Certificate ready for {$domainName}\n");
 						// Register for SNI-based cert selection
@@ -415,47 +357,18 @@ class Q_WebServer
 					} else {
 						fwrite(STDERR, "  [ACME] ✗ Failed for {$domainName}: " . ($result['error'] ?? 'unknown') . "\n");
 					}
+					} catch (Throwable $e) {
+						fwrite(STDERR, "  [ACME] ✗ {$domainName}: " . $e->getMessage() . "\n");
+					}
 				}, 'acme', array('queue' => true));
-			}
-		}
-
-		// ── Auto-TLS for branch subdomains ──────────────────
-		// Provision certs for any branch subdomains that don't have one yet.
-		// This runs in the parent process where $pendingChallenges is accessible.
-		if ($acmeEmail && class_exists('Q_WebServer_Branch', false)
-			|| class_exists('Q_WebServer_Branch')
-		) {
-			self::provisionBranchCerts($certDir, $acmeEmail, $acmeStaging, $host, $httpsPort);
-		}
-
-		// ── Pending branch cert timer (30s) ─────────────────
-		// Workers write marker files when a branch is created or renamed.
-		// The parent picks them up here and provisions certs.
-		// Always on: the control panel can save the ACME email after startup, and a
-		// worker's config is not the parent's, so each tick looks the email up again.
-		{
-			$_certDir = $certDir;
-			$_acmeStaging = $acmeStaging;
-			$_host = $host;
-			$_httpsPort = $httpsPort;
-			$_startEmail = $acmeEmail;
-			Q_Evented::repeat(30, function ()
-				use ($_certDir, $_acmeStaging, $_host, $_httpsPort, $_startEmail)
-			{
-				$email = $_startEmail;
-				if (!$email && class_exists('Q_WebServer_Panel')) {
-					$email = Q_WebServer_Panel::acmeEmail();
-				}
-				if (!$email) return;
-				// A certificate problem is reported in the panel; it never takes the server down
-				try {
-					self::checkPendingBranchCerts(
-						$_certDir, $email, $_acmeStaging, $_host, $_httpsPort
-					);
 				} catch (Throwable $e) {
-					fwrite(STDERR, "  [ACME] branch certificates: " . $e->getMessage() . "\n");
+					fwrite(STDERR, "  [ACME] ✗ Could not request a certificate for {$domainName}: " . $e->getMessage() . "\n");
+					try {
+						Q_WebServer_Acme::recordResult($certDir, $domainName, array('success' => false, 'error' => $e->getMessage()));
+					} catch (Throwable $e2) {
+					}
 				}
-			});
+			}
 		}
 
 		// ── Preload classes (before forking) ─────────────
@@ -497,71 +410,6 @@ class Q_WebServer
 			}
 		}
 
-		// ── SafeScript integration (before forking) ──────────────
-		// Load eagerly so the class is available in all forked workers via COW.
-		$__safeScriptFile = __DIR__ . '/WebServer/SafeScript.php';
-		if (is_file($__safeScriptFile) && !class_exists('Q_WebServer_SafeScript', false)) {
-			require_once $__safeScriptFile;
-		}
-		unset($__safeScriptFile);
-
-		// ── Config file loading + watcher ────────────────
-		// Load panel.json (and other config files) BEFORE forking workers so that
-		// forked workers inherit domain mappings via COW.  Without this, workers
-		// forked by Q_WebServer_Pool::__construct() have an empty Q_Config and
-		// serve the welcome page for every configured virtual host until the
-		// server is restarted (the config was previously loaded after the pool).
-		$configFiles = self::configFileList();
-		$configMtimes = [];
-		foreach ($configFiles as $cf) {
-			$configMtimes[$cf] = filemtime($cf);
-			// Initial load — merge config files at startup
-			$data = @json_decode(file_get_contents($cf), true);
-			if ($data && is_array($data)) {
-				self::normalizePanelConfig($data);
-				Q_Config::merge($data);
-			}
-		}
-		// Config watcher — always registered, even when no config files exist
-		// at startup. Config files (local/panel.json, local/app.json) may be
-		// created later by the TUI or panel; this poll picks them up.
-		Q_Evented::repeat(3, function () use (&$configMtimes) {
-			// panelConfigPath() may not have existed at startup (e.g. first visit
-			// to /Q/panel creates it). Dynamically add it to the watch list so
-			// domain mappings written by renderPanel() are picked up without a
-			// server restart.
-			if (class_exists('Q_WebServer_Panel', false)
-				&& method_exists('Q_WebServer_Panel', 'panelConfigPath')
-			) {
-				try {
-					$pcp = Q_WebServer_Panel::panelConfigPath();
-					if ($pcp && !isset($configMtimes[$pcp]) && is_file($pcp)) {
-						$configMtimes[$pcp] = 0; // trigger load on this tick
-					}
-				} catch (Exception $e) {}
-			}
-			// Also check for newly created standard config files
-			foreach (array('local/app.json', 'local/panel.json', 'config/app.json') as $candidate) {
-				if (!isset($configMtimes[$candidate]) && is_file($candidate)) {
-					$configMtimes[$candidate] = 0; // trigger load on this tick
-				}
-			}
-			foreach ($configMtimes as $cf => $mtime) {
-				clearstatcache(true, $cf);
-				$newMtime = @filemtime($cf);
-				if ($newMtime && $newMtime !== $mtime) {
-					$configMtimes[$cf] = $newMtime;
-					// Re-read the config
-					$data = @json_decode(file_get_contents($cf), true);
-					if ($data && is_array($data)) {
-						self::normalizePanelConfig($data);
-						Q_Config::merge($data);
-						fwrite(STDERR, date('H:i:s') . " config reloaded: $cf\n");
-					}
-				}
-			}
-		});
-
 		// ── Worker pool ──────────────────────────────────
 		// Workers are auto-detected in qbixserver.php before start() is called.
 		// If $workers > 0, create the pool.
@@ -573,43 +421,10 @@ class Q_WebServer
 				$bootFile = __DIR__ . '/WebServer/Boot.php';
 				if (is_file($bootFile)) {
 					require_once $bootFile;
-					$booted = Q_WebServer_Boot::start(self::$rootDir, $workers);
-					// If a preset is set but the Boot adapter didn't detect the
-					// framework, source transforms will break on re-inclusion in
-					// persistent workers. Fall back to fork-per-request.
-					if (!$booted && Q_Config::get('Q', 'compat', 'preset', null)) {
-						self::$pool->setForkPerRequest(true);
-					}
+					Q_WebServer_Boot::start(self::$rootDir, $workers);
 				}
 			}
 		}
-
-		// ── Co-resident SMTP listener ─────────────────────────
-		// Start an SMTP inbound listener inside this web process when
-		// Q.smtpserver.port is configured. The SMTP event loop registers
-		// its sockets into Q_Evented so SMTP and HTTP share one stream_select.
-		$__smtpPort = Q_Config::get('Q', 'smtpserver', 'port', null);
-		if ($__smtpPort !== null && (int) $__smtpPort !== 0) {
-			$__smtpFile = __DIR__ . '/WebServer/Smtp.php';
-			if (is_file($__smtpFile)) {
-				require_once $__smtpFile;
-				Q_WebServer_Smtp::start();
-			}
-		}
-		unset($__smtpPort, $__smtpFile);
-
-		// ── Co-resident XMPP listener ─────────────────────────
-		// Start an XMPP component server inside this web process when
-		// Q.xmppserver.port is configured.
-		$__xmppPort = Q_Config::get('Q', 'xmppserver', 'port', null);
-		if ($__xmppPort !== null && (int) $__xmppPort !== 0) {
-			$__xmppFile = __DIR__ . '/WebServer/Xmpp.php';
-			if (is_file($__xmppFile)) {
-				require_once $__xmppFile;
-				Q_WebServer_Xmpp::start();
-			}
-		}
-		unset($__xmppPort, $__xmppFile);
 
 		self::$running = true;
 
@@ -758,6 +573,8 @@ class Q_WebServer
 		if ($result === true) {
 			// Handshake complete — treat like a normal client
 			unset(self::$tlsPending[$key]);
+            self::$clientInfo[$key]=array('ip'=>Q_WebServer_Proxy::peerIp(stream_socket_get_name($client,true))??'0.0.0.0','connectTime'=>microtime(true));
+            self::$keepAliveCount[$key]=0;
 			self::$clientWatchers[$key] = Q_Evented::onReadable(
 				$client,
 				function ($c) { Q_WebServer::onClientData($c); }
@@ -874,66 +691,14 @@ class Q_WebServer
 				self::stop();
 				Q_Evented::stop();
 			});
-			// SIGUSR1: lightweight config reload (no restart).
-			// Sent by child processes after saving panel config changes.
-			Q_Evented::onSignal(SIGUSR1, function () {
-				$configFiles = self::configFileList();
-				// Also check for newly created files
-				foreach (array('local/app.json', 'local/panel.json', 'config/app.json') as $candidate) {
-					if (is_file($candidate) && !in_array($candidate, $configFiles)) {
-						$configFiles[] = $candidate;
-					}
-				}
-				if (class_exists('Q_WebServer_Panel', false)
-					&& method_exists('Q_WebServer_Panel', 'panelConfigPath')
-				) {
-					try {
-						$pcp = Q_WebServer_Panel::panelConfigPath();
-						if ($pcp && is_file($pcp) && !in_array($pcp, $configFiles)) {
-							$configFiles[] = $pcp;
-						}
-					} catch (\Exception $e) {}
-				}
-				foreach ($configFiles as $cf) {
-					$data = @json_decode(file_get_contents($cf), true);
-					if ($data && is_array($data)) {
-						self::normalizePanelConfig($data);
-						Q_Config::merge($data);
-					}
-				}
-			});
 			Q_Evented::onSignal(SIGHUP, function () {
 				echo "\n  Reloading (SIGHUP)...\n";
-				// Re-verify code signatures before restarting
-				if (class_exists('Q_WebServer_CodeVerifier', false)) {
-					$ok = Q_WebServer_CodeVerifier::reload();
-					if ($ok) {
-						echo "  Code verification passed after SIGHUP.\n";
-					} else {
-						echo "  Code verification failed after SIGHUP — keeping old code.\n";
-						return; // Don't restart with unverified code
-					}
-				}
 				self::stop();
 				Q_Evented::stop();
 				// Re-exec with same arguments
 				$args = $_SERVER['argv'] ?? array();
 				if (function_exists('pcntl_exec')) {
 					pcntl_exec(PHP_BINARY, $args);
-				}
-			});
-			// SIGUSR2: sidecar reload without full restart.
-			// Sent by the system service after a deploy writes new files
-			// and appends a sidecar entry. Re-reads the sidecar, re-computes
-			// the folder hash, re-verifies signatures, and updates the
-			// PHP file allowlist in-place. Never drops a running service.
-			Q_Evented::onSignal(SIGUSR2, function () {
-				if (class_exists('Q_WebServer_CodeVerifier', false)) {
-					echo "  Re-verifying code signatures (SIGUSR2)...\n";
-					$ok = Q_WebServer_CodeVerifier::reload();
-					echo $ok
-						? "  Code re-verification passed.\n"
-						: "  Code re-verification failed — keeping previous state.\n";
 				}
 			});
 			// Reap zombie children from fork-per-request PHP execution
@@ -975,29 +740,6 @@ class Q_WebServer
 		// Engine.IO ping timer — keeps Socket.IO connections alive
 		Q_Evented::repeat(25, function () {
 			Q_WebSocket::pingSocketIO();
-		});
-
-		// Memory watchdog — prevent runaway memory growth from locking up
-		// the machine (issue #52). Checks every 10 seconds, triggers GC and
-		// evicts caches when usage exceeds the soft limit.
-		// Default limit is half of available RAM (set in qbixserver.php),
-		// tunable via Q.webserver.memoryLimit (in MB).
-		$memLimitMB = Q_Config::get('Q', 'webserver', 'memoryLimit', 256);
-		$memLimit = $memLimitMB * 1048576; // MB → bytes
-		Q_Evented::repeat(10, function () use ($memLimit, $memLimitMB) {
-			$usage = memory_get_usage(true);
-			if ($usage > $memLimit) {
-				// Evict file cache first
-				$fileCount = count(Q_WebServer::$fileCache);
-				Q_WebServer::$fileCache = array();
-				Q_WebServer::$fileCacheSize = 0;
-				clearstatcache(true);
-				if (function_exists('gc_collect_cycles')) gc_collect_cycles();
-				$afterMB = round(memory_get_usage(true) / 1048576, 1);
-				echo date('[Y-m-d H:i:s]') . " Memory watchdog: usage exceeded {$memLimitMB}MB limit"
-					. " — evicted {$fileCount} cached files, now at {$afterMB}MB"
-					. " (tune with Q.webserver.memoryLimit)\n";
-			}
 		});
 
 		// Request timeout — kill workers that exceed the configured limit
@@ -1042,13 +784,6 @@ class Q_WebServer
 			});
 		}
 
-		// Restart the relay child if it exits (qbixserver.php defines the function when a relay is configured)
-		if (function_exists('qbix_relay_supervise') && !empty($GLOBALS['__qbix_relay'])) {
-			Q_Evented::repeat(5, function () {
-				qbix_relay_supervise();
-			});
-		}
-
 		// Hot reload — watch for file changes in classes/, handlers/, config/
 		if (Q_Config::get('Q', 'webserver', 'hotReload', false)) {
 			Q_HotReload::init();
@@ -1060,8 +795,36 @@ class Q_WebServer
 			});
 		}
 
-		// ── Config validation ────────────────────────────────
-		self::validateConfig();
+		// Config file watcher — re-read config on change (no restart needed)
+		$configFiles = self::configFileList();
+		if ($configFiles) {
+			$configMtimes = [];
+			foreach ($configFiles as $cf) {
+				$configMtimes[$cf] = filemtime($cf);
+				// Initial load: domains saved by the panel must survive a restart
+				$data = @json_decode(file_get_contents($cf), true);
+				if ($data && is_array($data)) {
+					self::normalizePanelConfig($data);
+					Q_Config::merge($data);
+				}
+			}
+			Q_Evented::repeat(3, function () use (&$configMtimes) {
+				foreach ($configMtimes as $cf => $mtime) {
+					clearstatcache(true, $cf);
+					$newMtime = @filemtime($cf);
+					if ($newMtime && $newMtime !== $mtime) {
+						$configMtimes[$cf] = $newMtime;
+						// Re-read the config
+						$data = @json_decode(file_get_contents($cf), true);
+						if ($data && is_array($data)) {
+							self::normalizePanelConfig($data);
+							Q_Config::merge($data);
+							fwrite(STDERR, date('H:i:s') . " config reloaded: $cf\n");
+						}
+					}
+				}
+			});
+		}
 
 		// Metrics — buffered logging and time-series stats
 		$metricsFile = __DIR__ . '/WebServer/Metrics.php';
@@ -1076,19 +839,6 @@ class Q_WebServer
 			Q_Evented::repeat(86400, function () {
 				Q_WebServer_Metrics::purgeOld();
 			});
-		}
-
-		// Client-side metrics — script injection and event collection
-		$clientMetricsFile = __DIR__ . '/WebServer/ClientMetrics.php';
-		if (is_file($clientMetricsFile)) {
-			require_once $clientMetricsFile;
-			if (Q_WebServer_ClientMetrics::enabled()) {
-				Q_WebServer_ClientMetrics::init();
-				// Daily purge of old TSV files
-				Q_Evented::repeat(86400, function () {
-					Q_WebServer_ClientMetrics::purgeOld();
-				});
-			}
 		}
 
 		Q_Evented::run();
@@ -1137,7 +887,7 @@ class Q_WebServer
 			// in parseRequest(), defaulting to 127.0.0.1
 			$ip = '127.0.0.1';
 		} else {
-			$ip = $peer ? explode(':', $peer)[0] : '0.0.0.0';
+			$ip = Q_WebServer_Proxy::peerIp($peer) ?? '0.0.0.0';
 		}
 		self::$clientInfo[$key] = array(
 			'ip' => $ip,
@@ -1180,18 +930,8 @@ class Q_WebServer
 	 */
 	static function requestComplete($buf)
 	{
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		if ($headerEnd === false) return false;
-		if ($buf[0] !== 'P') return true;   // only POST/PUT/PATCH carry a body
-		if (preg_match('/transfer-encoding:\s*chunked/i', $buf)) {
-			$bodyPart = substr($buf, $headerEnd + 4);
-			return strpos($bodyPart, "\r\n0\r\n") !== false
-				|| strpos($bodyPart, "\n0\n") !== false;
-		}
-		$cl = 0;
-		if (preg_match('/content-length:\s*(\d+)/i', $buf, $m)) $cl = (int) $m[1];
-		if ($cl <= 0) return true;
-		return (strlen($buf) - $headerEnd - 4) >= $cl;
+		$frame = Q_WebServer_HttpFraming::inspect($buf, self::$maxPostSize);
+		return $frame['complete'] || $frame['error'] !== 0;
 	}
 
 	static function onClientData($client)
@@ -1203,10 +943,17 @@ class Q_WebServer
 		// any incoming data (HTTP pipelining) — don't try to parse yet.
 		if ((self::$clientState[$key] ?? 'reading') === 'waiting') {
 			$chunk = @fread($client, 65536);
+			if ($chunk === '' && !feof($client)) return;
 			if ($chunk === false || $chunk === '') {
 				// Client disconnected while we were processing their request.
 				// Mark as dead — the Pool will detect this when it tries to write.
 				self::$clientState[$key] = 'dead';
+				return;
+			}
+			if (strlen(self::$buffers[$key]) + strlen($chunk) > Q_WebServer_HttpFraming::bufferLimit(self::$maxPostSize)) {
+				// A response may already be in flight. Close without interleaving
+				// another HTTP response with the worker's bytes.
+				self::closeClient($key);
 				return;
 			}
 			self::$buffers[$key] .= $chunk;
@@ -1228,7 +975,14 @@ class Q_WebServer
 
 		if (!$havePipelined) {
 			$chunk = @fread($client, 65536);
+			if ($chunk === '' && !feof($client)) return;
 			if ($chunk === false || $chunk === '') {
+				self::closeClient($key);
+				return;
+			}
+			if (strlen(self::$buffers[$key]) + strlen($chunk) > Q_WebServer_HttpFraming::bufferLimit(self::$maxPostSize)) {
+				self::sendResponse($client, 413, 'Payload Too Large',
+					'text/plain; charset=utf-8', array('Connection'=>'close'));
 				self::closeClient($key);
 				return;
 			}
@@ -1236,35 +990,16 @@ class Q_WebServer
 			$buf = self::$buffers[$key];
 		}
 
-		// Wait for complete headers
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		if ($headerEnd === false) {
-			if (strlen($buf) > 65536) self::closeClient($key);
+		$frame = Q_WebServer_HttpFraming::inspect($buf, self::$maxPostSize, true);
+		if ($frame['error']) {
+			$messages = array(400=>'Bad Request', 413=>'Payload Too Large',
+				431=>'Request Header Fields Too Large', 501=>'Not Implemented');
+			self::sendResponse($client, $frame['error'], $messages[$frame['error']] ?? 'Bad Request',
+				'text/plain; charset=utf-8', array('Connection'=>'close'));
+			self::closeClient($key);
 			return;
 		}
-
-		// Wait for complete body on POST/PUT/PATCH
-		$firstChar = $buf[0];
-		if ($firstChar === 'P') { // POST, PUT, PATCH all start with P
-			$cl = 0;
-			$isChunked = (bool) preg_match('/transfer-encoding:\s*chunked/i', $buf);
-			if (preg_match('/content-length:\s*(\d+)/i', $buf, $m)) {
-				$cl = (int) $m[1];
-			}
-			// Respect PHP's post_max_size (default 8M)
-			if ($cl > self::$maxPostSize) {
-				self::sendResponse($client, 413, 'Payload Too Large');
-				self::closeClient($key);
-				return;
-			}
-			if ($isChunked) {
-				// Chunked: wait for terminating 0\r\n\r\n
-				$bodyPart = substr($buf, $headerEnd + 4);
-				if (strpos($bodyPart, "\r\n0\r\n") === false && strpos($bodyPart, "\n0\n") === false) return;
-			} elseif ($cl > 0) {
-				if (strlen($buf) - $headerEnd - 4 < $cl) return;
-			}
-		}
+		if (!$frame['complete']) return;
 
 		// Cancel read timeout (request received)
 		if (isset(self::$timeoutWatchers[$key])) {
@@ -1272,19 +1007,10 @@ class Q_WebServer
 			unset(self::$timeoutWatchers[$key]);
 		}
 
-		// Calculate consumed bytes for pipelining support
-		$headerEnd = strpos($buf, "\r\n\r\n");
-		$bodyLen = 0;
-		$firstChar = $buf[0];
-		if ($firstChar === 'P') { // POST/PUT/PATCH
-			if (preg_match('/content-length:\s*(\d+)/i', $buf, $clm)) {
-				$bodyLen = (int) $clm[1];
-			}
-		}
-		$consumed = $headerEnd + 4 + $bodyLen;
+		$consumed = $frame['consumed'];
 
 		$start = microtime(true);
-		$parsed = self::parseRequest($buf);
+		$parsed = self::parsedFrame($frame);
 
 		// Parse cookies into $parsed for auth checks in parent process
 		$parsed['cookies'] = self::parseCookieHeader(
@@ -1330,7 +1056,10 @@ class Q_WebServer
 
 		// Resolve proxy headers for real client IP
 		$directIp = self::$clientInfo[$key]['ip'] ?? '0.0.0.0';
-		$parsed['clientIp'] = Q_WebServer_Proxy::clientIp($directIp, $parsed['headers']);
+		$parsed['_directIp']=$directIp;
+        $parsed['_isTls']=!empty(stream_get_meta_data($client)['crypto']);
+        $parsed['_scheme']=Q_WebServer_Proxy::clientProto($directIp,$parsed['headers'],$parsed['_isTls']);
+        $parsed['clientIp'] = Q_WebServer_Proxy::clientIp($directIp, $parsed['headers']);
 		$parsed['_remoteAddr'] = $parsed['clientIp'];
 		$peer = stream_socket_get_name($client, true);
 		$parsed['_remotePort'] = $peer ? (int) substr(strrchr($peer, ':'), 1) : 0;
@@ -1340,7 +1069,8 @@ class Q_WebServer
 		if ($maxKeepAlive === null) $maxKeepAlive = (int) Q_Config::get('Q', 'webserver', 'keepAlive', 'max', 100);
 		$connHeader = strtolower($parsed['headers']['connection'] ?? 'keep-alive');
 		self::$keepAliveCount[$key] = (self::$keepAliveCount[$key] ?? 0) + 1;
-		$parsed['_keepAlive'] = ($connHeader !== 'close')
+		$parsed['_keepAlive'] = (!in_array('close', array_map('trim', explode(',', $connHeader)), true))
+			&& strtolower($parsed['headers']['upgrade'] ?? '') !== 'websocket'
 			&& self::$keepAliveCount[$key] < $maxKeepAlive;
 		// Propagate into headers array so processResponse can access it
 		$parsed['headers']['_keepAlive'] = $parsed['_keepAlive'];
@@ -1351,7 +1081,7 @@ class Q_WebServer
 			$__t0 = hrtime(true);
 			$keepOpen = self::handleRequest($client, $parsed);
 			$__dt = (hrtime(true) - $__t0) / 1e6;
-			if ($__dt > 5 && !Q_Config::get('Q', 'webserver', 'quiet', false)) fwrite(STDERR, sprintf("  SLOW handleRequest: %.1fms %s %s\n", $__dt, $parsed['method'], $parsed['uri']));
+			if ($__dt > 5) fwrite(STDERR, sprintf("  SLOW handleRequest: %.1fms %s %s\n", $__dt, $parsed['method'], $parsed['uri']));
 		} catch (\Throwable $e) {
 			// A forked child on its way to its role, not an error
 			if ($e instanceof Q_WebServer_Role) throw $e;
@@ -1365,21 +1095,6 @@ class Q_WebServer
 			);
 			if (self::$onRequest) {
 				(self::$onRequest)($parsed['method'] ?? 'GET', $parsed['uri'] ?? '/', 500, $ms);
-			}
-			// Log the error and access entry
-			if (class_exists('Q_WebServer_Log', false)) {
-				Q_WebServer_Log::error(
-					($parsed['method'] ?? 'GET') . ' ' . ($parsed['uri'] ?? '/') . ' => 500',
-					$e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine()
-				);
-				Q_WebServer_Log::access(
-					$parsed['clientIp'] ?? '0.0.0.0',
-					$parsed['method'] ?? 'GET', $parsed['uri'] ?? '/',
-					500, strlen($msg),
-					$parsed['headers']['referer'] ?? '',
-					$parsed['headers']['user-agent'] ?? '',
-					$ms
-				);
 			}
 			return;
 		} finally {
@@ -1412,40 +1127,13 @@ class Q_WebServer
 			);
 			// Metrics: buffered logging, clickstream, time-series
 			if (class_exists('Q_WebServer_Metrics', false)) {
-				// Resolve app name from host config
-				$_metricsHost = $parsed['headers']['host'] ?? null;
-				$_metricsApp = null;
-				if ($_metricsHost) {
-					$_metricsApp = Q_Config::get('Q', 'app', $_metricsHost, null);
-					if (!$_metricsApp) {
-						// Try hostConfig name or root dir basename as fallback
-						$_hc = self::$currentHostConfig;
-						if ($_hc) {
-							$_metricsApp = $_hc['name'] ?? null;
-							if (!$_metricsApp && !empty($_hc['root'])) {
-								$_metricsApp = basename(rtrim($_hc['root'], '/\\'));
-							}
-						}
-					}
-				}
-				// Resolve branch name
-				$_metricsBranch = null;
-				if (!empty($parsed['_branch'])) {
-					$_metricsBranch = $parsed['_branch'];
-				} elseif (!empty($parsed['_branchRecord']['name'])) {
-					$_metricsBranch = $parsed['_branchRecord']['name'];
-				}
 				Q_WebServer_Metrics::recordRequest(
 					self::$lastStatus, $ms,
 					$parsed['method'], $parsed['uri'],
 					$parsed['clientIp'] ?? ($parsed['_remoteAddr'] ?? ''),
 					$parsed['headers']['user-agent'] ?? '',
 					self::$lastBytes,
-					$parsed['cookies'] ?? [],
-					$_metricsHost,
-					$parsed['headers'] ?? [],
-					$_metricsApp,
-					$_metricsBranch
+					$parsed['cookies'] ?? []
 				);
 			}
 			self::$lastBytes = 0;
@@ -1520,46 +1208,10 @@ class Q_WebServer
 
 		// Reverse cache check (before any dispatch)
 		$cached = Q_WebServer_Cache::get($parsed);
-		if ($cached) {
-			// Never serve a stale HTML cache entry for a URL whose extension is a
-			// known static-file type (image, CSS, JS, etc.) and whose file now exists
-			// on disk. This handles the same stale-null-cache race as handleRequest().
-			$_cachedCT = $cached['headers']['Content-Type'] ?? '';
-			if (strpos($_cachedCT, 'text/html') !== false) {
-				$_ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-				if ($_ext && in_array($_ext, self::$allowedExtensions)) {
-					$_fsPath = self::resolveStatic($path);
-					if ($_fsPath && is_file($_fsPath)) {
-						Q_WebServer_Cache::purgeByKey(Q_WebServer_Cache::cacheKey($parsed));
-						$cached = null;
-					}
-					unset($_fsPath);
-				}
-				unset($_ext);
-			}
-			unset($_cachedCT);
-		}
 		if ($cached) return $cached;
 
 		if ($path === '/Q/event' && $method === 'POST') {
 			return self::handleRemoteEvent($parsed);
-		}
-
-		// Upstream-room webhooks and the relay's live push. Public: each request authenticates
-		// itself (adapter verify(), HMAC signature). The post-response trim is not run here
-		// because an external driver owns the response; the relay loop trims instead.
-		require_once __DIR__ . '/WebServer/RelayRoute.php';
-		if (Q_WebServer_RelayRoute::owns($path)) {
-			if (!empty($parsed['_branchRecord'])) {
-				return array('status' => 404, 'body' => '{"error":"not found"}',
-					'headers' => array('Content-Type' => 'application/json'));
-			}
-			$direct = $parsed['_directIp'] ?? ($parsed['clientIp'] ?? '');
-			return Q_WebServer_RelayRoute::handle($parsed, array(
-				'directIp' => $direct,
-				'clientIp' => $parsed['clientIp'] ?? $direct,
-				'isTls' => !empty($parsed['https']),
-			));
 		}
 
 		// Discovery documents: AI catalog, RFC 9727 API catalog, MCP server card
@@ -1567,6 +1219,13 @@ class Q_WebServer
 			require_once __DIR__ . '/WebServer/Discovery.php';
 			$disc = Q_WebServer_Discovery::route($path, $parsed);
 			if ($disc) return $disc;
+		}
+
+		// LLM discovery endpoint
+		if ($path === '/llms.txt' || $path === '/.well-known/llm.txt') {
+			return array('status' => 200, 'body' => self::serveLlmsTxt($parsed),
+				'headers' => array('Content-Type' => 'text/plain; charset=utf-8',
+					'Access-Control-Allow-Origin' => '*'));
 		}
 
 		// Server discovery — .well-known/qbix
@@ -1584,64 +1243,19 @@ class Q_WebServer
 			if (strpos($wellKnown, 'openclaiming/') === 0) {
 				return self::wellKnownOpenClaiming($parsed, $wellKnown);
 			}
-			// OpenAI domain verification for ChatGPT plugins
-			if ($wellKnown === 'openai-apps-challenge') {
-				$token = Q_Config::get('Q', 'mcp', 'openai', 'verificationToken', '');
-				return array('status' => 200, 'body' => $token,
-					'headers' => array('Content-Type' => 'text/plain'));
-			}
 		}
 
-		// LLM discovery endpoint
-		if ($path === '/llms.txt' || $path === '/.well-known/llm.txt') {
-			return array('status' => 200, 'body' => self::serveLlmsTxt($parsed),
-				'headers' => array('Content-Type' => 'text/plain; charset=utf-8',
-					'Access-Control-Allow-Origin' => '*'));
-		}
-
-		// MCP streamable HTTP transport endpoint
-		if ($path === '/mcp') {
-			require_once __DIR__ . '/WebServer/MCP.php';
-			return Q_WebServer_MCP::handle($parsed);
-		}
-
-		if ($path === '/Q/health') {
-			if (Q_Config::get('Q', 'dashboard', null) === false) {
-				return array('status' => 404, 'body' => 'Not found');
-			}
-			$stats = Q_WebServer_Dashboard::getStats();
-			$result = array('status' => 'ok') + $stats;
-			if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
-				$result['cluster'] = Q_WebServer_Cluster::status();
-			}
-			if (class_exists('Q_WebServer_Boot', false) && Q_WebServer_Boot::$adapter) {
-				$result['boot'] = Q_WebServer_Boot::status();
-			}
-			return array('status'=>200, 'body'=>json_encode($result),
-				'headers'=>array('Content-Type'=>'application/json'));
-		}
-		if ($path === '/Q/metrics') {
-			if (class_exists('Q_WebServer_Metrics', false)) {
-				return array('status'=>200,
-					'body' => Q_WebServer_Metrics::prometheus(),
-					'headers'=>array('Content-Type'=>'text/plain; version=0.0.4'));
-			}
-			return array('status'=>404, 'body'=>'Metrics not enabled');
-		}
-		// Client-side metrics: event collection + bundled script serving
-		if (class_exists('Q_WebServer_ClientMetrics', false)
-			&& Q_WebServer_ClientMetrics::enabled()
-		) {
-			$cmEndpoint = Q_WebServer_ClientMetrics::endpoint();
-			if ($path === $cmEndpoint) {
-				return Q_WebServer_ClientMetrics::handlePost($parsed);
-			}
-			if (strpos($path, $cmEndpoint . '/') === 0) {
-				$filename = basename($path);
-				$result = Q_WebServer_ClientMetrics::serveScript($filename);
-				if ($result) return $result;
-			}
-		}
+        if ($path==='/Q/health') {
+            if (Q_Config::get('Q','dashboard',null)===false) return array('status'=>404,'body'=>'Not found');
+            $result=Q_WebServer_Dashboard::health($parsed);
+            return array('status'=>200,'body'=>json_encode($result),'headers'=>array('Content-Type'=>'application/json','Cache-Control'=>'no-store'));
+        }
+        if (in_array($path,array('/Q/metrics','/Q/stats'),true)) {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
+            if ($path==='/Q/stats') return array('status'=>200,'body'=>json_encode(Q_WebServer_Dashboard::getStats()),'headers'=>array('Content-Type'=>'application/json','Cache-Control'=>'no-store'));
+            if (class_exists('Q_WebServer_Metrics',false)) return array('status'=>200,'body'=>Q_WebServer_Metrics::prometheus(),'headers'=>array('Content-Type'=>'text/plain; version=0.0.4','Cache-Control'=>'no-store'));
+            return array('status'=>404,'body'=>'Metrics not enabled');
+        }
 		if ($path === '/Q/attestation') {
 			$attFile = __DIR__ . '/WebServer/Trust.php';
 			if (is_file($attFile)) {
@@ -1651,23 +1265,6 @@ class Q_WebServer
 					'headers'=>array('Content-Type'=>'application/json'));
 			}
 			return array('status'=>404, 'body'=>'Attestation not available');
-		}
-		// ── Email tracking routes (unauthenticated — called from email clients) ──
-		if ($path === '/Q/relay/open' || $path === '/Q/relay/click') {
-			$trackerFile = __DIR__ . '/Relay/EmailTracker.php';
-			if (is_file($trackerFile)) {
-				require_once __DIR__ . '/Relay/Db.php';
-				require_once $trackerFile;
-				$qs = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qs);
-				$trackingId = $qs['id'] ?? '';
-				if ($path === '/Q/relay/open' && $trackingId) {
-					return Q_Relay_EmailTracker::handleOpen($trackingId, $parsed);
-				} elseif ($path === '/Q/relay/click' && $trackingId && !empty($qs['url'])) {
-					return Q_Relay_EmailTracker::handleClick($trackingId, $qs['url'], $parsed);
-				}
-			}
-			return array('status' => 404, 'body' => 'Not found');
 		}
 		// ── Mesh sync endpoints (unauthenticated — called by other servers) ──
 		if (strpos($path, '/Q/sync/') === 0) {
@@ -1703,6 +1300,7 @@ class Q_WebServer
 			return array('status' => 404, 'body' => 'Clustering not active');
 		}
 		if ($path === '/Q/cluster/status') {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
 			if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
 				return array('status' => 200,
 					'body' => json_encode(Q_WebServer_Cluster::status()),
@@ -1773,47 +1371,16 @@ class Q_WebServer
 				'headers' => array('Content-Type' => 'application/json'));
 		}
 
-		if ($path === '/Q/phpinfo') {
-			ob_start();
-			phpinfo();
-			$html = self::phpinfoHtml(ob_get_clean());
-			return array('status' => 200, 'body' => $html,
-				'headers' => array('Content-Type' => 'text/html; charset=utf-8'));
-		}
-
-		if ($path === '/Q/dashboard' || $path === '/Q/dashboard/') {
-			if (Q_Config::get('Q', 'dashboard', null) === false) {
-				return array('status' => 404, 'body' => 'Not found');
-			}
-			// Static dashboard token (from config)
-			$token = Q_Config::get('Q', 'dashboard', 'token', null);
-			if ($token !== null) {
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$given = $qp['token'] ?? '';
-				if ($given !== $token) {
-					return array('status' => 403, 'body' => 'Forbidden — token required',
-						'headers' => array('Content-Type' => 'text/plain'));
-				}
-			}
-			// Panel password — require a valid session cookie
-			if (Q_WebServer_Panel::hasPassword()) {
-				$cookie = $parsed['cookies']['Q_panel_token'] ?? '';
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$qToken = $qp['token'] ?? '';
-				if (!Q_WebServer_Panel::validateToken($cookie)
-					&& !Q_WebServer_Panel::validateToken($qToken)
-					&& ($token === null || $qToken !== $token)
-				) {
-					// Redirect to panel login, then back here
-					return array('status' => 302, 'body' => '',
-						'headers' => array('Location' => '/Q/panel?next=' . urlencode('/Q/dashboard')));
-				}
-			}
-			return array('status'=>200, 'body'=>Q_WebServer_Dashboard::renderHtml($parsed),
-				'headers'=>array('Content-Type'=>'text/html; charset=utf-8'));
-		}
+        if ($path==='/Q/phpinfo') {
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>401,'body'=>'Authentication required');
+            ob_start();phpinfo();$html=self::phpinfoHtml(ob_get_clean());
+            return array('status'=>200,'body'=>$html,'headers'=>array('Content-Type'=>'text/html; charset=utf-8','Cache-Control'=>'no-store'));
+        }
+        if ($path==='/Q/dashboard'||$path==='/Q/dashboard/') {
+            if (Q_Config::get('Q','dashboard',null)===false) return array('status'=>404,'body'=>'Not found');
+            if (!Q_WebServer_Dashboard::authorized($parsed)) return array('status'=>302,'body'=>'','headers'=>array('Location'=>'/Q/panel?next=%2FQ%2Fdashboard','Cache-Control'=>'no-store'));
+            return array('status'=>200,'body'=>Q_WebServer_Dashboard::renderHtml($parsed),'headers'=>array('Content-Type'=>'text/html; charset=utf-8','Cache-Control'=>'no-store'));
+        }
 		if (self::isBlocked($path)) {
 			return array('status'=>403, 'body'=>self::renderErrorPage(403, $path),
 				'headers'=>array('Content-Type'=>'text/plain'));
@@ -1836,20 +1403,11 @@ class Q_WebServer
 				// explicitly made listable. The welcome page used to return
 				// unconditionally, which left the listing below unreachable
 				// for '/' however it was configured.
-				// Branch subdomains skip the welcome page — the branch is already
-				// resolved and the site simply has no index file yet.
-				if ($path === '/' and !self::isIndexed($path) && empty($parsed['_branch'])) {
+				if ($path === '/' and !self::isIndexed($path)) {
 					// A domain with an app but no index file yet gets the welcome page too, saying what is missing
 					$reason = (self::$currentHostConfig && !empty(self::$currentHostConfig['root'])) ? 'empty' : 'default';
 					return array('status' => 200, 'body' => self::renderWelcome($parsed, $reason),
 						'headers' => array('Content-Type' => 'text/html; charset=utf-8'));
-				}
-				// Branch subdomain with no index → show a helpful page instead of welcome
-				if ($path === '/' && !empty($parsed['_branch'])) {
-					$bName = htmlspecialchars($parsed['_branch'], ENT_QUOTES, 'UTF-8');
-					return array('status' => 200, 'body' => self::renderBranchNoIndex($bName),
-						'headers' => array('Content-Type' => 'text/html; charset=utf-8',
-							'Cache-Control' => 'no-store'));
 				}
 				// Show directory listing if indexed
 				if (self::isIndexed($path)) {
@@ -1900,36 +1458,6 @@ class Q_WebServer
 				return $response;
 			}
 
-			if ($ext === 'safe') {
-				// SafeScript dispatch: peek at @env header to decide server vs. client.
-				// Files with @env server are executed in-process and produce a response.
-				// Files without @env or with @env browser are served as static source
-				// (application/safescript) so browsers can run them via the JS runtime.
-				$source = file_get_contents($fsPath);
-				$isServerSide = ($source !== false)
-					&& (strpos($source, '@env server') !== false);
-				if ($isServerSide) {
-					// Ensure the SafeScript integration class is available.
-					// Loaded eagerly at startup; this fallback covers the case where
-					// the eager load did not propagate into this worker.
-					if (!class_exists('Q_WebServer_SafeScript', false)) {
-						$__ssFile = __DIR__ . '/WebServer/SafeScript.php';
-						if (is_file($__ssFile)) require_once $__ssFile;
-						unset($__ssFile);
-					}
-					if (class_exists('Q_WebServer_SafeScript', false)) {
-						try {
-							return Q_WebServer_SafeScript::executeForRoute($fsPath, $parsed);
-						} catch (\Throwable $e) {
-							$msg = json_encode(array('error' => $e->getMessage()));
-							return array('status' => 500, 'body' => $msg,
-								'headers' => array('Content-Type' => 'application/json'));
-						}
-					}
-				}
-				// @env browser or no @env — fall through to static serving below
-			}
-
 			if (in_array($ext, self::$allowedExtensions)
 				&& ($method === 'GET' || $method === 'HEAD')
 			) {
@@ -1953,27 +1481,9 @@ class Q_WebServer
 
 		// Clean URL → index.php
 		if (is_file(self::$rootDir . 'index.php')) {
-			// Same guard as handleRequest(): a URL with a known static-file extension
-			// that has no file on disk is a 404, not an SPA route. Without this check
-			// the PHP app serves its home-page and the browser caches it, then gets
-			// 304 Not Modified on repeat visits instead of the correct 404 Not Found.
-			if ($ext && in_array($ext, self::$allowedExtensions)) {
-				return array('status'=>404, 'body'=>self::render404($path),
-					'headers'=>array('Content-Type'=>'text/html; charset=utf-8'));
-			}
 			$response = self::dispatchToQ($parsed);
 			$response = self::processPhpResponse($response, $parsed['headers']);
-			// Don't cache an HTML fallback response for a URL whose extension is a
-			// known static-file type (image, JS, CSS, etc.). If the actual file
-			// appears on disk later we must serve it, not a stale HTML error page.
-			$_respCT = $response['headers']['Content-Type'] ?? '';
-			$_respExt = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-			$_isHtmlForStaticExt = strpos($_respCT, 'text/html') !== false
-				&& $_respExt && in_array($_respExt, self::$allowedExtensions);
-			if (!$_isHtmlForStaticExt) {
-				Q_WebServer_Cache::put($parsed, $response);
-			}
-			unset($_respCT, $_respExt, $_isHtmlForStaticExt);
+			Q_WebServer_Cache::put($parsed, $response);
 			return $response;
 		}
 
@@ -2065,20 +1575,7 @@ class Q_WebServer
 	 */
 	private static function handleRequest($client, $parsed)
 	{
-		$__tp = array(); $__tp['start'] = hrtime(true);
-		$method = $parsed['method'];
-		$path = $parsed['path'];
-
-		// Clear the stream wrapper's per-request stat cache so that
-		// file_exists() reflects the current filesystem state.
-		// Panel and branch resolution happen outside the worker loop,
-		// so they need this cleared here.
-		if (class_exists('Q_WebServer_CompatFileWrapper', false)
-			&& method_exists('Q_WebServer_CompatFileWrapper', 'clearStatCache')
-		) {
-			Q_WebServer_CompatFileWrapper::clearStatCache();
-		}
-
+		self::$lastParsed = $parsed;
 		// A request carrying a CDN's own headers (cf-ray ...) means that domain is fronted by it.
 		if (isset($parsed['headers']['cf-ray']) || isset($parsed['headers']['x-amz-cf-id'])
 			|| isset($parsed['headers']['fastly-client-ip']) || isset($parsed['headers']['x-sucuri-id'])
@@ -2087,11 +1584,9 @@ class Q_WebServer
 		) {
 			Q_WebServer_Panel::noteCdn($parsed['headers']);
 		}
-
-		// Store request headers for ClientMetrics Sec-Fetch-Dest check
-		if (class_exists('Q_WebServer_ClientMetrics', false)) {
-			Q_WebServer_ClientMetrics::setRequestHeaders($parsed['headers'] ?? array());
-		}
+		$__tp = array(); $__tp['start'] = hrtime(true);
+		$method = $parsed['method'];
+		$path = $parsed['path'];
 
 		// ?Q.clearCache — flush all in-memory caches and re-read config
 		$qs = $parsed['query'] ?? '';
@@ -2118,19 +1613,7 @@ class Q_WebServer
 		if (!$hostConfig) {
 			$hostConfig = Q_Config::get('Q', 'webserver', 'domains', $host, null);
 		}
-
-		// If no config found, check DOCUMENT_ROOT from reverse proxy
-		// (nginx can pass this via proxy_set_header X-Document-Root $document_root)
-		if (!$hostConfig && $host) {
-			$proxyDocRoot = $parsed['headers']['x-document-root'] ?? null;
-			// Only believe it from a proxy on this machine; anyone else could name any directory.
-			$peer = $proxyDocRoot ? (string) @stream_socket_get_name($client, true) : '';
-			$fromLocalProxy = preg_match('/^(127\.|\[?::1\]?(:\d+)?$)/', $peer) === 1;
-			if ($proxyDocRoot && $fromLocalProxy && is_dir($proxyDocRoot)) {
-				$hostConfig = array('root' => $proxyDocRoot);
-			}
-		}
-
+		self::$currentHostConfig = $hostConfig ?: null;
 		if ($hostConfig && isset($hostConfig['root'])) {
 			$vroot = realpath($hostConfig['root']);
 			if ($vroot && is_dir($vroot)) {
@@ -2153,6 +1636,7 @@ class Q_WebServer
 					}
 					// If provisioning succeeded, re-check the host config
 					$hostConfig = Q_Config::get('Q', 'webserver', 'domains', $host, null);
+					self::$currentHostConfig = $hostConfig ?: null;
 					if ($hostConfig && isset($hostConfig['root'])) {
 						$vroot = realpath($hostConfig['root']);
 						if ($vroot && is_dir($vroot)) {
@@ -2161,239 +1645,22 @@ class Q_WebServer
 					}
 				}
 			}
-
-			// Still no config after autohost. A domain name nothing claims gets the welcome page,
-			// whatever the default root holds: the server must not show one app's site under a
-			// domain that was never set up for it. Reaching the server as localhost or by IP address
-			// (health checks, tools, a first run) still serves the default root, and the welcome page
-			// never hides the server's own /Q/ routes (the panel it points to).
+			// A domain name nothing claims gets the welcome page, when the server is set to do that
+			// (Q.webserver.unknownHosts = "welcome"). The default, "root", serves the default root
+			// for it, as it always has. localhost and IP addresses always get the default root,
+			// and the server's own /Q/ routes are never hidden.
 			$ownRoute = $path === '/Q' || strncmp($path, '/Q/', 3) === 0;
-			// By IP or localhost, a siteless root still serves what is really there: files, and
-			// directories the config makes listable. Only the bare root falls to the welcome page.
-			$servesHere = !self::isDomainName($host)
-				&& (self::isIndexed($path) || ($path !== '/' && self::resolveStatic($path)));
-			// A subdomain of an app's domain may be one of its branches, which are resolved further down.
-			// The welcome page must not pre-empt them, so settle that first.
-			$isBranchHost = false;
-			if (!$hostConfig && !$ownRoute && ($dotAt0 = strpos($host, '.')) !== false) {
-				$parent0 = substr($host, $dotAt0 + 1);
-				if (Q_Config::get('Q', 'webserver', 'hosts', $parent0, null)
-					?: Q_Config::get('Q', 'webserver', 'domains', $parent0, null)) {
-					$branchFile0 = __DIR__ . '/WebServer/Branch.php';
-					if (!class_exists('Q_WebServer_Branch', false) && is_file($branchFile0)) {
-						require_once $branchFile0;
-					}
-					$isBranchHost = class_exists('Q_WebServer_Branch', false)
-						&& (bool) Q_WebServer_Branch::resolve($host, $parsed['headers'] ?? array(), $parsed['cookies'] ?? array());
-				}
-			}
-			if (!$hostConfig && !$ownRoute && !$servesHere && !$isBranchHost
-				&& (self::isDomainName($host) || ($path === '/' && !self::defaultRootHasSite()))) {
+			if (!$hostConfig && !$ownRoute && self::isDomainName($host)
+				&& Q_Config::get('Q', 'webserver', 'unknownHosts', 'root') === 'welcome') {
 				$panelPath = Q_Config::get('Q', 'webserver', 'panel', 'path', '/Q/panel');
 				// The standard welcome page, src/Q/welcome.php
-				// A subdomain of a domain that has an app is not "no app": it is a branch that does not exist
-				$dotAt = strpos($host, '.');
-				$parentHost = $dotAt !== false ? substr($host, $dotAt + 1) : '';
-				if ($parentHost !== '' && (Q_Config::get('Q', 'webserver', 'hosts', $parentHost, null)
-					?: Q_Config::get('Q', 'webserver', 'domains', $parentHost, null))) {
-					return self::sendResponse($client, 404,
-						self::renderWelcome($parsed, 'nobranch', array('sub' => substr($host, 0, $dotAt), 'main' => $parentHost)),
-						'text/html; charset=utf-8', array('X-Robots-Tag' => 'noindex'));
-				}
 				$welcomeHtml = self::renderWelcome($parsed, 'unclaimed');
 				return self::sendResponse($client, 200, $welcomeHtml, 'text/html; charset=utf-8');
 			}
-		}
 
-		// Store hostConfig for sandbox enforcement in child processes
-		self::$currentHostConfig = $hostConfig;
-
-		// ── Branch resolution ─────────────────────────────────
-		// After vhost resolution, check whether this request targets a branch.
-		// If so, swap rootDir to the branch's CoW directory.
-		// Eagerly load Branch class when the request looks like a branch
-		// subdomain or branches feature is configured, so unknown subdomains
-		// get a 404 even on the first request.
-		if (!class_exists('Q_WebServer_Branch', false)) {
-			$needsBranch = false;
-			// If host looks like subdomain.knownApp, we need Branch for routing
-			if (!$hostConfig) {
-				$dot = strpos($host, '.');
-				if ($dot !== false) {
-					$parentHost = substr($host, $dot + 1);
-					$parentCfg = Q_Config::get('Q', 'webserver', 'hosts', $parentHost, null)
-						?: Q_Config::get('Q', 'webserver', 'domains', $parentHost, null);
-					if ($parentCfg) {
-						$needsBranch = true;
-					}
-				}
-			}
-			// Also load if branches feature is configured
-			if (!$needsBranch) {
-				$needsBranch = (bool)Q_Config::get('Q', 'webserver', 'branches', null);
-			}
-			if ($needsBranch) {
-				$branchFile = dirname(__FILE__) . '/WebServer/Branch.php';
-				if (file_exists($branchFile)) {
-					require_once $branchFile;
-				}
-			}
-		}
-		if (class_exists('Q_WebServer_Branch', false)) {
-			$branchRecord = Q_WebServer_Branch::resolve(
-				$host,
-				$parsed['headers'] ?? array(),
-				$parsed['cookies'] ?? array()
-			);
-			if ($branchRecord && !empty($branchRecord['root'])) {
-				$broot = realpath($branchRecord['root']);
-				if ($broot && is_dir($broot)) {
-					self::$rootDir = rtrim(str_replace(array('/', '\\'), DS, $broot), DS) . DS;
-				}
-				// Store branch info in parsed request for downstream use
-				// (sandbox, credential injection, write restrictions)
-				$parsed['_branch'] = Q_WebServer_Branch::$current;
-				$parsed['_branchRecord'] = $branchRecord;
-
-				// ── Branch authentication ──────────────────────
-				// Every branch request must be authenticated.
-				// authenticateForBranch() checks panel session,
-				// Bearer token, Basic auth, and wildcard access.
-				$authResult = Q_WebServer_Branch::authenticateForBranch(
-					$branchRecord,
-					$parsed['headers'] ?? array(),
-					$parsed['cookies'] ?? array()
-				);
-				// ── Branch password gate ──────────────────────────────────────
-				// If the branch is password-protected, public (wildcard *) visitors
-				// must pass the gate. Authenticated users (panel session, bearer
-				// token, basic auth) bypass it because they are already identified.
-				if ($authResult && ($authResult['user'] ?? '') === '*'
-					&& !empty($branchRecord['passwordProtected'])
-					&& !empty($branchRecord['passwordHash'])
-				) {
-					$gateOk = false;
-					// Check the gate cookie set by a successful form submission
-					$gateCookieName = 'Q_branch_gate_' . preg_replace('/[^A-Za-z0-9]/', '_', Q_WebServer_Branch::$current ?? '');
-					$gateCookie = $parsed['cookies'][$gateCookieName] ?? '';
-					if ($gateCookie !== '') {
-						$gateOk = password_verify($gateCookie, $branchRecord['passwordHash']);
-					}
-					if (!$gateOk && $parsed['method'] === 'POST' && ($parsed['uri'] ?? '') === '/_qbix_branch_gate') {
-						// Handle form submission
-						$body = $parsed['body'] ?? '';
-						parse_str($body, $formData);
-						$submitted = $formData['branch_password'] ?? '';
-						if ($submitted !== '' && password_verify($submitted, $branchRecord['passwordHash'])) {
-							// Set a session cookie carrying the plain password (verified on each request)
-							$cookieVal = $submitted;
-							$setCookie = $gateCookieName . '=' . urlencode($cookieVal)
-								. '; Path=/; HttpOnly; SameSite=Lax'
-								. (isset($parsed['https']) ? '; Secure' : '');
-							$redirect = $formData['redirect'] ?? '/';
-							self::sendResponse($client, 302, '', 'text/html', [
-								'Set-Cookie' => $setCookie,
-								'Location' => $redirect,
-							]);
-							return false;
-						}
-						// Wrong password — fall through to show the gate page with error
-						$gateError = true;
-					}
-					if (!$gateOk) {
-						$bname = htmlspecialchars((string) ($branchRecord['name'] ?? Q_WebServer_Branch::$current ?? ''), ENT_QUOTES, 'UTF-8');
-						$redirect = htmlspecialchars($parsed['uri'] ?? '/', ENT_QUOTES, 'UTF-8');
-						$errorMsg = !empty($gateError) ? '<p class="err">' . Q_Text::t('Incorrect password. Please try again.') . '</p>' : '';
-						$heading = Q_Text::t('This branch is password protected');
-						$label = Q_Text::t('Password');
-						$btn = Q_Text::t('Enter');
-						$page = '<!DOCTYPE html><html lang="en"><head>'
-							. '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-							. '<meta name="robots" content="noindex"><title>' . htmlspecialchars($heading) . '</title>'
-							. '<style>*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;'
-							. 'display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;'
-							. 'background:#f4f5f7;color:#1a1d23}'
-							. 'form{background:#fff;padding:40px 32px;border-radius:12px;box-shadow:0 4px 24px rgba(0,0,0,.10);max-width:380px;width:100%;text-align:center}'
-							. 'h1{font-size:1.2rem;margin:0 0 8px}p{color:#666;margin:0 0 20px;font-size:.95rem}'
-							. 'input[type=password]{width:100%;padding:10px 14px;border:1.5px solid #d0d3db;border-radius:8px;font-size:1rem;outline:none;transition:border .2s}'
-							. 'input[type=password]:focus{border-color:#4a90e2}'
-							. 'button{margin-top:14px;width:100%;padding:11px;background:#4a90e2;color:#fff;border:none;border-radius:8px;font-size:1rem;cursor:pointer;font-weight:600}'
-							. 'button:hover{background:#3a7fd2}'
-							. '.err{color:#c0392b;font-size:.9rem;margin:-8px 0 12px}'
-							. '@media(prefers-color-scheme:dark){body{background:#0e1117}form{background:#1a1f2c;box-shadow:0 4px 24px rgba(0,0,0,.4)}p{color:#9099b0}'
-							. 'input[type=password]{background:#252b3b;border-color:#353d55;color:#d0d4dc}}</style>'
-							. '</head><body><form method="POST" action="/_qbix_branch_gate">'
-							. '<input type="hidden" name="redirect" value="' . $redirect . '">'
-							. '<h1>' . htmlspecialchars($heading) . '</h1>'
-							. ($bname ? '<p>' . htmlspecialchars($bname) . '</p>' : '')
-							. $errorMsg
-							. '<input type="password" name="branch_password" placeholder="' . htmlspecialchars($label) . '" autofocus>'
-							. '<button type="submit">' . htmlspecialchars($btn) . '</button>'
-							. '</form></body></html>';
-						self::sendResponse($client, 200, $page, 'text/html; charset=utf-8');
-						return false;
-					}
-				}
-				// ─────────────────────────────────────────────────────────────
-
-				if (!$authResult) {
-					// A private branch. Say so, and say how to open it, instead of a bare "error".
-					// A browser is asked for the branch password only when the branch has one and
-					// no credentials came with the request; otherwise the prompt would lead nowhere.
-					$hasCreds = !empty($parsed['headers']['authorization']) || !empty($parsed['cookies']['Q_panel_token']);
-					$prompt = !$hasCreds && !empty($branchRecord['password']);
-					$bn = htmlspecialchars((string) ($branchRecord['name'] ?? Q_WebServer_Branch::$current ?? ''), ENT_QUOTES, 'UTF-8');
-					$bm = htmlspecialchars((string) ($branchRecord['appHost'] ?? ''), ENT_QUOTES, 'UTF-8');
-					$page = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-						. '<meta name="robots" content="noindex"><title>Private branch</title><style>'
-						. 'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:520px;margin:14vh auto;padding:0 20px;color:#333;line-height:1.6}'
-						. 'code{background:#eee;padding:1px 5px;border-radius:3px}a{color:#2a7fff}'
-						. '@media(prefers-color-scheme:dark){body{background:#111520;color:#d0d4dc}code{background:#1a1f2e}}</style></head><body>'
-						. '<h1>This branch is private</h1>'
-						. '<p>The branch' . ($bn ? ' <code>' . $bn . '</code>' : '') . ($bm ? ' of ' . $bm : '') . ' is open only to the people it was shared with.</p>'
-						. '<p>If it is yours: sign in to the <a href="https://' . ($bm ?: 'localhost') . '/Q/panel#branches">Control Panel</a>'
-						. ', open Branches, and use <b>Access</b> on this branch to share it with a person, or with everyone to make it public.</p>'
-						. ($bm ? '<p><a href="https://' . $bm . '/">Go to the live site &rarr;</a></p>' : '')
-						. '</body></html>';
-					self::sendResponse($client, $prompt ? 401 : 403, $page, 'text/html; charset=utf-8',
-						$prompt ? array('WWW-Authenticate' => 'Basic realm="Branch"') : array());
-					return false;
-				}
-				// Attach auth result to the branch record so workers
-				// can enforce file-level permissions
-				$parsed['_branchRecord']['user'] = $authResult['user'];
-				$parsed['_branchRecord']['branchPerm'] = $authResult['branchPerm'];
-				$parsed['_branchRecord']['fileTier'] = $authResult['fileTier'];
-				$parsed['_branchRecord']['preset'] = $authResult['preset'];
-				$parsed['_branchRecord']['userPaths'] = $authResult['userPaths'];
-				$parsed['_branchRecord']['userConfig'] = $authResult['userConfig'];
-			} elseif (!$branchRecord && !$hostConfig) {
-				// Host looks like subdomain.knownApp but no branch matched → 404
-				$dot = strpos($host, '.');
-				if ($dot !== false) {
-					$parentHost = substr($host, $dot + 1);
-					$parentCfg = Q_Config::get('Q', 'webserver', 'hosts', $parentHost, null)
-						?: Q_Config::get('Q', 'webserver', 'domains', $parentHost, null);
-					if ($parentCfg) {
-						// Not the app itself: a subdomain serves a branch, and this one does not exist.
-						// Say what to do, rather than answering with a bare line. 404 and noindex, since
-						// wildcard DNS makes any number of these names.
-						return self::sendResponse($client, 404,
-							self::renderWelcome($parsed, 'nobranch', array('sub' => substr($host, 0, $dot), 'main' => $parentHost)),
-							'text/html; charset=utf-8', array('X-Robots-Tag' => 'noindex'));
-					}
-				}
-			}
 		}
 
 		$__tp['vhost'] = hrtime(true);
-
-		// Set language from Accept-Language for server-generated pages
-		$acceptLang = $parsed['headers']['accept-language'] ?? '';
-		if ($acceptLang) {
-			Q_Text::setLanguageFromHeader($acceptLang);
-		}
-
 		// 1. Dashboard + Panel + WebSocket + Health (/Q/*)
 		// 1. Serve built-in assets (JS clients, logo, bundled frontend)
 		$assetMap = array();
@@ -2425,7 +1692,9 @@ class Q_WebServer
 		if (strpos($path, '/Q/plugins/') === 0) {
 			$relPath = substr($path, 11); // strip /Q/plugins/
 			$bundledFile = __DIR__ . DS . 'plugins' . DS . str_replace('/', DS, $relPath);
-			if (file_exists($bundledFile) && is_file($bundledFile)) {
+			$appOwnFile = self::$rootDir . 'Q' . DS . 'plugins' . DS . str_replace('/', DS, $relPath);
+			if (file_exists($bundledFile) && is_file($bundledFile)
+			&& !file_exists($appOwnFile)) { // an app's own plugin web files take priority
 				$ext = strtolower(pathinfo($bundledFile, PATHINFO_EXTENSION));
 				$mimeMap = array(
 					'js' => 'application/javascript', 'json' => 'application/json',
@@ -2442,6 +1711,11 @@ class Q_WebServer
 
 		$__tp['assets'] = hrtime(true);
 		// 2. Server discovery + federation endpoints
+		if ($path === '/llms.txt' || $path === '/.well-known/llm.txt') {
+			self::sendResponse($client, 200, self::serveLlmsTxt($parsed), 'text/plain; charset=utf-8',
+				array('Access-Control-Allow-Origin' => '*'));
+			return false;
+		}
 		// Discovery documents: AI catalog, RFC 9727 API catalog, MCP server card
 		if (strpos($path, '/.well-known/') === 0 || $path === '/mcp/server-card' || $path === '/llms.txt' || $path === '/llm.txt') {
 			require_once __DIR__ . '/WebServer/Discovery.php';
@@ -2465,12 +1739,6 @@ class Q_WebServer
 				$wkResponse = self::wellKnownMCP($parsed);
 			} elseif (strpos($wellKnown, 'openclaiming/') === 0) {
 				$wkResponse = self::wellKnownOpenClaiming($parsed, $wellKnown);
-			} elseif ($wellKnown === 'ai-plugin.json') {
-				$wkResponse = self::wellKnownAIPlugin($parsed);
-			} elseif ($wellKnown === 'openai-apps-challenge') {
-				$token = Q_Config::get('Q', 'mcp', 'openai', 'verificationToken', '');
-				$wkResponse = array('status' => 200, 'body' => $token,
-					'headers' => array('Content-Type' => 'text/plain'));
 			}
 
 			if ($wkResponse) {
@@ -2482,79 +1750,6 @@ class Q_WebServer
 			}
 			// Fall through for other .well-known files (apple-app-site-association, acme, etc.)
 		}
-
-		// LLM discovery endpoint
-		if ($path === '/llms.txt' || $path === '/.well-known/llm.txt') {
-			$body = self::serveLlmsTxt($parsed);
-			self::sendResponse($client, 200, $body,
-				'text/plain; charset=utf-8',
-				array('Access-Control-Allow-Origin' => '*'));
-			return false;
-		}
-
-		// MCP streamable HTTP transport endpoint
-		if ($path === '/mcp') {
-			require_once __DIR__ . '/WebServer/MCP.php';
-			$response = Q_WebServer_MCP::handle($parsed);
-			self::sendResponse($client, $response['status'] ?? 200,
-				$response['body'] ?? '',
-				$response['headers']['Content-Type'] ?? 'application/json',
-				$response['headers'] ?? array());
-			return false;
-		}
-
-		// Branch collaboration REST API
-		if (strpos($path, '/api/branch/') === 0 && $method === 'POST') {
-			require_once __DIR__ . '/WebServer/Branch.php';
-			require_once __DIR__ . '/WebServer/MCP.php';
-			$endpoint = substr($path, strlen('/api/branch/'));
-			$toolMap = array(
-				'list' => 'branch_list',
-				'create' => 'branch_create',
-				'export' => 'branch_export',
-				'push' => 'branch_push',
-				'patch' => 'branch_patch',
-				'request-merge' => 'branch_request_merge',
-				'files' => 'file_list',
-				'read' => 'file_read',
-			);
-			if (isset($toolMap[$endpoint])) {
-				$body = $parsed['body'] ?? '';
-				$arguments = json_decode($body, true) ?: array();
-				$response = Q_WebServer_MCP::handleBranchTool(
-					$toolMap[$endpoint], $arguments, $parsed
-				);
-				$responseBody = json_encode($response, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-				self::sendResponse($client, 200, $responseBody, 'application/json', array(
-					'Access-Control-Allow-Origin' => '*',
-				));
-				return false;
-			}
-			self::sendResponse($client, 404, 'Unknown branch API endpoint', 'text/plain');
-			return false;
-		}
-		// Branch export download (GET)
-		if (strpos($path, '/api/branch/download/') === 0
-			&& ($method === 'GET' || $method === 'POST')
-		) {
-			require_once __DIR__ . '/WebServer/Branch.php';
-			$token = substr($path, strlen('/api/branch/download/'));
-			$download = Q_WebServer_Branch::serveDownload($token);
-			if ($download && file_exists($download['path'])) {
-				$content = file_get_contents($download['path']);
-				$ext = pathinfo($download['name'], PATHINFO_EXTENSION);
-				$mime = $ext === 'zip' ? 'application/zip' : 'application/gzip';
-				self::sendResponse($client, 200, $content, $mime, array(
-					'Content-Disposition' => 'attachment; filename="' . $download['name'] . '"',
-					'Content-Length' => strlen($content),
-				));
-				@unlink($download['path']);
-			} else {
-				self::sendResponse($client, 404, 'Download not found or expired', 'text/plain');
-			}
-			return false;
-		}
-
 		if ($path === '/Q/event' && $method === 'POST') {
 			$response = self::handleRemoteEvent($parsed);
 			self::sendResponse($client, $response['status'] ?? 200, $response['body'] ?? '',
@@ -2562,84 +1757,17 @@ class Q_WebServer
 			return false;
 		}
 
-		// Upstream-room webhooks (/Q/relay/hook/{platform}) and the relay's live push
-		// (/Q/relay/push). Public on purpose: each request authenticates itself, via the
-		// platform adapter's verify() or the X-Relay-Signature HMAC, so there is no panel session
-		// or token check here. Both run in this process, which owns the room workers and has
-		// relay.db access. A request that resolved to a branch is refused: a branch is a sandboxed
-		// copy of the app and must not write into the server-wide relay.db.
-		require_once __DIR__ . '/WebServer/RelayRoute.php';
-		if (Q_WebServer_RelayRoute::owns($path)) {
-			if (!empty($parsed['_branchRecord'])) {
-				self::sendResponse($client, 404, '{"error":"not found"}', 'application/json');
-				return false;
-			}
-			$response = Q_WebServer_RelayRoute::handle($parsed, self::relayRouteContext($client, $parsed));
-			$type = 'application/json';
-			$extra = $response['headers'] ?? array();
-			foreach ($extra as $hk => $hv) {
-				if (strcasecmp($hk, 'Content-Type') === 0) { $type = $hv; unset($extra[$hk]); }
-			}
-			$extra['_skipErrorPage'] = true;
-			self::sendResponse($client, $response['status'], $response['body'], $type, $extra);
-			Q_WebServer_RelayRoute::afterResponse($response);
-			return false;
-		}
-
-		// POST /Q/wake: start a room from outside. Authenticated by the app's own HMAC secret (see
-		// Q_WebServer_WakeRoute); the tenant comes from the host the server resolved above.
-		if ($path === Q_WebServer_WakeRoute::PATH) {
-			$response = Q_WebServer_WakeRoute::handle($parsed,
-				Q_WebSocket_Tenant::fromRequest($host, $hostConfig, self::$rootDir, $parsed['_branchRecord'] ?? null),
-				self::relayRouteContext($client, $parsed));
-			$type = 'application/json';
-			$extra = $response['headers'];
-			unset($extra['Content-Type']);
-			$extra['_skipErrorPage'] = true;
-			self::sendResponse($client, $response['status'], $response['body'], $type, $extra);
-			return false;
-		}
-
 		$__tp['wellknown'] = hrtime(true);
 		// 3. Dashboard + Panel + WebSocket + Health (/Q/*)
 		if (strpos($path, '/Q/') === 0) {
-			if ($path === '/Q/ws') {
-				if (Q_Config::get('Q', 'dashboard', null) === false) {
-					self::sendResponse($client, 404, 'Not found');
-					return false;
-				}
-				// Authenticate: require panel session token or dashboard token
-				$qp = array();
-				if (!empty($parsed['query'])) parse_str($parsed['query'], $qp);
-				$wsToken = $qp['token'] ?? '';
-				$cookieToken = $parsed['cookies']['Q_panel_token'] ?? '';
-				$authed = false;
-				// Check query token against panel sessions
-				if ($wsToken && Q_WebServer_Panel::validateToken($wsToken)) {
-					$authed = true;
-				}
-				// Check cookie against panel sessions
-				if (!$authed && $cookieToken && Q_WebServer_Panel::validateToken($cookieToken)) {
-					$authed = true;
-				}
-				// Check against static dashboard token
-				$dashToken = Q_Config::get('Q', 'dashboard', 'token', null);
-				if ($dashToken !== null && ($wsToken === $dashToken || $cookieToken === $dashToken)) {
-					$authed = true;
-				}
-				// If no password is set yet (first run), allow unauthenticated
-				if (!Q_WebServer_Panel::hasPassword()) {
-					$authed = true;
-				}
-				if (!$authed) {
-					self::sendResponse($client, 403, 'Forbidden — token required');
-					return false;
-				}
-				$upgraded = Q_WebSocket::upgrade(
-					$client, $parsed['headers'], null, 'dashboard'
-				);
-				return $upgraded; // true = keep open
-			}
+            if ($path==='/Q/ws') {
+                if (Q_Config::get('Q','dashboard',null)===false) {self::sendResponse($client,404,'Not found');return false;}
+                if (!Q_WebServer_Dashboard::authorized($parsed)
+                    || (!empty($parsed['cookies']) && !Q_WebServer_PanelAuth::sameOrigin($parsed))) {
+                    self::sendResponse($client,403,'Authenticated same-origin connection required');return false;
+                }
+                return Q_WebSocket::upgrade($client,$parsed['headers'],null,'dashboard','/Q/ws',$parsed,true);
+            }
 			// Documentation viewer
 			if ($path === '/Q/docs/marked.min.js') {
 				$jsPath = self::$serverDir . '/web/js/marked.min.js';
@@ -2651,6 +1779,7 @@ class Q_WebServer
 				}
 			}
 			if ($path === '/Q/phpinfo') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
 				ob_start();
 				phpinfo();
 				$html = self::phpinfoHtml(ob_get_clean());
@@ -2686,34 +1815,17 @@ class Q_WebServer
 					'application/json');
 				return false;
 			}
-			if ($path === '/Q/health') {
-				if (Q_Config::get('Q', 'dashboard', null) === false) {
-					self::sendResponse($client, 404, 'Not found');
-					return false;
-				}
-				$stats = Q_WebServer_Dashboard::getStats();
-				$result = array('status' => 'ok') + $stats;
-				if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
-					$result['cluster'] = Q_WebServer_Cluster::status();
-				}
-				if (class_exists('Q_WebServer_Boot', false) && Q_WebServer_Boot::$adapter) {
-					$result['boot'] = Q_WebServer_Boot::status();
-				}
-				self::sendResponse($client, 200,
-					json_encode($result),
-					'application/json');
-				return false;
-			}
-			if ($path === '/Q/metrics') {
-				if (class_exists('Q_WebServer_Metrics', false)) {
-					self::sendResponse($client, 200,
-						Q_WebServer_Metrics::prometheus(),
-						'text/plain; version=0.0.4');
-				} else {
-					self::sendResponse($client, 404, 'Metrics not enabled');
-				}
-				return false;
-			}
+            if ($path==='/Q/health') {
+                if (Q_Config::get('Q','dashboard',null)===false) {self::sendResponse($client,404,'Not found');return false;}
+                $result=Q_WebServer_Dashboard::health($parsed);
+                self::sendResponse($client,200,json_encode($result),'application/json',array('Cache-Control'=>'no-store'));return false;
+            }
+            if ($path==='/Q/metrics') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
+                if (class_exists('Q_WebServer_Metrics',false)) self::sendResponse($client,200,Q_WebServer_Metrics::prometheus(),'text/plain; version=0.0.4',array('Cache-Control'=>'no-store'));
+                else self::sendResponse($client,404,'Metrics not enabled');
+                return false;
+            }
 			if ($path === '/Q/attestation') {
 				$trustFile = __DIR__ . '/WebServer/Trust.php';
 				if (is_file($trustFile)) {
@@ -2749,6 +1861,7 @@ class Q_WebServer
 				return false;
 			}
 			if ($path === '/Q/cluster/status') {
+                if (!Q_WebServer_Dashboard::authorized($parsed)) {self::sendResponse($client,401,'Authentication required');return false;}
 				if (class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster::isActive()) {
 					self::sendResponse($client, 200,
 						json_encode(Q_WebServer_Cluster::status()),
@@ -2770,51 +1883,6 @@ class Q_WebServer
 			// Dashboard (live stats)
 			$handled = Q_WebServer_Dashboard::handle($client, $parsed);
 			if ($handled) return false;
-			// File manager (/Q/files)
-			require_once __DIR__ . '/WebServer/Files.php';
-			$handled = Q_WebServer_Files::handle($client, $parsed);
-			if ($handled) return false;
-			// Client-side metrics scripts (must be before catch-all redirect)
-			if (strpos($path, '/Q/clientMetrics') === 0
-				&& class_exists('Q_WebServer_ClientMetrics', false)
-				&& Q_WebServer_ClientMetrics::enabled()
-			) {
-				$cmEndpoint = Q_WebServer_ClientMetrics::endpoint();
-				if ($path === $cmEndpoint && $method === 'POST') {
-					$result = Q_WebServer_ClientMetrics::handlePost($parsed);
-					self::sendResponse($client, $result['status'],
-						$result['body'], $result['headers']['Content-Type'] ?? 'application/json',
-						$result['headers'] ?? array());
-					return false;
-				}
-				if (strpos($path, $cmEndpoint . '/') === 0) {
-					$filename = basename($path);
-					$result = Q_WebServer_ClientMetrics::serveScript($filename);
-					if ($result) {
-						self::sendResponse($client, $result['status'],
-							$result['body'], $result['headers']['Content-Type'] ?? 'application/javascript',
-							$result['headers'] ?? array());
-						return false;
-					}
-				}
-			}
-			// Catch-all: redirect unknown /Q/ routes to the panel.
-			// Exception: if the path resolves to a real PHP (or static) file on
-			// disk, fall through to the normal file-serving logic below so that
-			// an app that places scripts under its own /Q/ directory works as
-			// expected. (Regression vs. original HEAD, where unknown /Q/ paths
-			// always fell through — the catch-all is a v3.4 panel addition.)
-			$_qFsPath = self::resolveStatic($path);
-			if (!$_qFsPath) {
-				$_qScript = self::$rootDir . ltrim($path, '/');
-				if (is_file($_qScript)) $_qFsPath = $_qScript;
-			}
-			if (!$_qFsPath) {
-				self::sendRedirect($client, '/Q/panel');
-				return false;
-			}
-			// Real file found — let it fall through to file/PHP handling below.
-			unset($_qFsPath, $_qScript);
 		}
 
 		// 2. WebSocket upgrade on any path
@@ -2825,9 +1893,7 @@ class Q_WebServer
 				function ($sk, $msg) use ($path) {
 					Q_WebSocket::dispatchEvent($sk, $msg, $path);
 				},
-				null, $path,
-				// Which app and branch this socket belongs to, from what was resolved above.
-				Q_WebSocket_Tenant::fromRequest($host, $hostConfig, self::$rootDir, $parsed['_branchRecord'] ?? null)
+				null, $path, $parsed
 			);
 			return $upgraded;
 		}
@@ -2853,59 +1919,9 @@ class Q_WebServer
 		// 4. Reverse cache check (before forking a worker)
 		$cached = Q_WebServer_Cache::get($parsed);
 		if ($cached) {
-			// Never serve a cached HTML response for a URL that now resolves to a
-			// static file on disk.  This prevents stale cache entries (written when
-			// the file did not yet exist) from hiding images, JS, CSS, etc. once
-			// the file appears.  The re-resolve is cheap because resolveStatic()
-			// keeps its own in-memory path cache.
-			$_cachedCT = $cached['headers']['Content-Type'] ?? '';
-			if (strpos($_cachedCT, 'text/html') !== false) {
-				$_cachedFsPath = self::resolveStatic($path);
-				if ($_cachedFsPath && is_file($_cachedFsPath)) {
-					// Static file is now present — discard the stale HTML cache entry
-					Q_WebServer_Cache::purgeByKey(Q_WebServer_Cache::cacheKey($parsed));
-					$cached = null;
-				} elseif (!$_cachedFsPath) {
-					// No file on disk and no matching static path: if the URL carries a
-					// known static-file extension (html, js, css …) the cached HTML is a
-					// PHP app fallback (the app's home-page) served for a non-existent
-					// URL, NOT a valid response. Discard it so the routing logic below
-					// can return the correct 404. Without this, repeat visits get the
-					// stale home-page from cache forever, and the browser caches it too,
-					// turning subsequent conditional requests into 304 instead of 404.
-					$_cachedExt = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-					if ($_cachedExt && in_array($_cachedExt, self::$allowedExtensions)) {
-						Q_WebServer_Cache::purgeByKey(Q_WebServer_Cache::cacheKey($parsed));
-						$cached = null;
-					}
-					unset($_cachedExt);
-				}
-				unset($_cachedFsPath);
-			}
-			unset($_cachedCT);
-		}
-		if ($cached) {
 			self::sendResponse($client, $cached['status'],
 				$cached['body'], $cached['headers']['Content-Type'] ?? 'text/html',
 				$cached['headers']);
-			// stale-while-revalidate: dispatch a background worker to refresh
-			// the cache while we've already served the stale response.
-			if (Q_WebServer_Cache::needsRevalidation($cached)) {
-				// The client already got the response. Dispatch a fire-and-forget
-				// worker to re-render. We pass a /dev/null client since the output
-				// goes to the cache, not the network.
-				$devNull = @fopen('/dev/null', 'w');
-				if ($devNull && self::$pool) {
-					$fsPath = self::resolveStatic($path);
-					if ($fsPath && is_file($fsPath)) {
-						self::$pool->dispatch($devNull, $parsed, $fsPath);
-					} elseif (is_file(self::$rootDir . 'index.php')) {
-						self::$pool->dispatch($devNull, $parsed, self::$rootDir . 'index.php');
-					} else {
-						@fclose($devNull);
-					}
-				}
-			}
 			return false;
 		}
 
@@ -2934,18 +1950,9 @@ class Q_WebServer
 				// explicitly made listable. The welcome page used to return
 				// unconditionally, which left the listing below unreachable
 				// for '/' however it was configured.
-				// Branch subdomains skip the welcome page — the branch is already
-				// resolved and the site simply has no index file yet.
-				if ($path === '/' and !self::isIndexed($path) && empty($parsed['_branch'])) {
+				if ($path === '/' and !self::isIndexed($path)) {
 					$reason = (self::$currentHostConfig && !empty(self::$currentHostConfig['root'])) ? 'empty' : 'default';
 					self::sendResponse($client, 200, self::renderWelcome($parsed, $reason), 'text/html; charset=utf-8');
-					return false;
-				}
-				// Branch subdomain with no index → show a helpful page instead of welcome
-				if ($path === '/' && !empty($parsed['_branch'])) {
-					$bName = htmlspecialchars($parsed['_branch'], ENT_QUOTES, 'UTF-8');
-					self::sendResponse($client, 200, self::renderBranchNoIndex($bName), 'text/html; charset=utf-8',
-						array('Cache-Control' => 'no-store'));
 					return false;
 				}
 				// Show directory listing if indexed
@@ -2988,48 +1995,6 @@ class Q_WebServer
 				return self::handlePhp($client, $parsed, $fsPath);
 			}
 
-			// SafeScript files: @env server → execute server-side; otherwise serve as source
-			if ($ext === 'safe') {
-				$source = file_get_contents($fsPath);
-				$isServerSide = ($source !== false)
-					&& (strpos($source, '@env server') !== false);
-				if ($isServerSide) {
-					if (!class_exists('Q_WebServer_SafeScript', false)) {
-						$__ssFile = __DIR__ . '/WebServer/SafeScript.php';
-						if (is_file($__ssFile)) require_once $__ssFile;
-						unset($__ssFile);
-					}
-					if (class_exists('Q_WebServer_SafeScript', false)) {
-						try {
-							// RFC 9110 §9.3.2: HEAD is semantically identical to GET.
-							$__isHead = ($parsed['method'] ?? 'GET') === 'HEAD';
-							if ($__isHead) {
-								$parsed['method'] = 'GET';
-							}
-							$response = Q_WebServer_SafeScript::executeForRoute($fsPath, $parsed);
-							if ($__isHead) {
-								$parsed['method'] = 'HEAD'; // restore
-								$response['body'] = '';
-							}
-							$__respH = $response['headers'];
-							$__ct = $__respH['Content-Type'] ?? 'application/json';
-							unset($__respH['Content-Type']);
-							return self::sendResponse(
-								$client,
-								$response['status'],
-								$response['body'],
-								$__ct,
-								$__respH
-							);
-						} catch (\Throwable $e) {
-							$msg = json_encode(array('error' => $e->getMessage()));
-							return self::sendResponse($client, 500, $msg, 'application/json');
-						}
-					}
-				}
-				// @env browser or no @env — fall through to static serving below
-			}
-
 			// Static file
 			if ($method === 'GET' || $method === 'HEAD') {
 				// Image resize/convert: ?w=300 or ?w=300&h=200
@@ -3070,16 +2035,6 @@ class Q_WebServer
 		// 7. Clean URL → route through index.php (if exists)
 		$indexPhp = self::$rootDir . 'index.php';
 		if (is_file($indexPhp)) {
-			// A URL whose extension is a known static-file type (html, js, css …)
-			// but whose file is absent from disk is a 404, not an SPA/clean-URL route.
-			// Routing it to index.php causes the PHP app to serve its home-page instead,
-			// which the browser then caches and re-fetches as 304 Not Modified on repeat
-			// visits rather than the correct 404 Not Found. The MIME type also becomes
-			// wrong because the cached home-page is reused with its original content-type.
-			if ($ext && in_array($ext, self::$allowedExtensions)) {
-				self::sendResponse($client, 404, self::render404($path), 'text/html; charset=utf-8');
-				return false;
-			}
 			return self::handlePhp($client, $parsed, $indexPhp);
 		}
 
@@ -3197,10 +2152,6 @@ class Q_WebServer
 			$pid = Q_WebServer_Fork::fork();
 			if ($pid === 0) {
 				// ── CHILD: run dispatch pipeline ──
-				// Apply per-app sandbox before any app code runs
-				if (class_exists('Q_WebServer_Sandbox', false) && self::$currentHostConfig) {
-					Q_WebServer_Sandbox::apply(self::$currentHostConfig, rtrim(self::$rootDir, DS));
-				}
 				while (ob_get_level()) ob_end_clean();
 				ob_start();
 				$status = 200;
@@ -3306,8 +2257,6 @@ class Q_WebServer
 
 		$body = ob_get_clean();
 		header_remove();
-		require_once __DIR__ . '/WebServer/State.php';
-		Q_WebServer_State::resetSession();
 		list($_SERVER, $_GET, $_POST, $_REQUEST, $_COOKIE) = $saved;
 
 		$_method = $parsed['method'] ?? 'GET';
@@ -3324,22 +2273,6 @@ class Q_WebServer
 	 */
 	private static function handlePhp($client, $parsed, $scriptPath)
 	{
-		// ── Code verification allowlist check ──
-		// If CodeVerifier is active, only execute PHP files that were
-		// present when the folder hash was computed and verified.
-		if (class_exists('Q_WebServer_CodeVerifier', false)
-			&& Q_WebServer_CodeVerifier::isActive()
-		) {
-			$realScript = realpath($scriptPath);
-			if ($realScript !== false && !Q_WebServer_CodeVerifier::isAllowed($realScript)) {
-				$uri = $parsed['path'] ?? $scriptPath;
-				fwrite(STDERR, "[CodeVerifier] BLOCKED: {$uri} → {$realScript} "
-					. "not in signed code set\n");
-				self::respond($client, 403, "Forbidden: script not in verified code set");
-				return false;
-			}
-		}
-
 		// Timing profile from handleRequest
 		if (isset($parsed['_tp'])) {
 			$tp = $parsed['_tp'];
@@ -3425,10 +2358,6 @@ class Q_WebServer
 				// Fork failed — fall through to in-process execution
 			} elseif ($pid === 0) {
 				// ── CHILD: handle request, write response to client, exit ──
-				// Apply per-app sandbox before any app code runs
-				if (class_exists('Q_WebServer_Sandbox', false) && self::$currentHostConfig) {
-					Q_WebServer_Sandbox::apply(self::$currentHostConfig, rtrim(self::$rootDir, DS));
-				}
 				$parsed['_scriptPath'] = $scriptPath;
 				$parsed['_client'] = $client; // for SSE/streaming in dispatchToQ
 
@@ -3623,7 +2552,7 @@ try {
     $code = http_response_code(); if (Q_WebServer::responseCode() !== 200) $status = Q_WebServer::responseCode(); if ($code) $status = $code;
 } catch (Throwable $e) { $status = 500; ob_clean(); echo $e->getMessage(); $headers['Content-Type']='text/plain'; }
 $body = ob_get_clean();
-echo json_encode(array('status'=>$status,'headers'=>$headers,'body_b64'=>base64_encode($body)), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+echo json_encode(compact('status','body','headers'), JSON_UNESCAPED_SLASHES);
 WORKER;
 
 		// Write worker code to a temp file (reuse across requests)
@@ -3666,14 +2595,7 @@ WORKER;
 		);
 
 		$phpBin = defined('PHP_BINARY') ? PHP_BINARY : 'php';
-		// Apply sandbox restrictions via PHP -d flags for subprocess isolation
-		$sandboxFlags = '';
-		if (class_exists('Q_WebServer_Sandbox', false) && self::$currentHostConfig) {
-			$sandboxFlags = Q_WebServer_Sandbox::subprocessFlags(
-				self::$currentHostConfig, rtrim(self::$rootDir, DS)
-			);
-		}
-		$process = proc_open($phpBin . $sandboxFlags . ' ' . escapeshellarg($workerFile), $descriptors, $pipes);
+		$process = proc_open($phpBin . ' ' . escapeshellarg($workerFile), $descriptors, $pipes);
 
 		if (!is_resource($process)) {
 			// proc_open failed — last resort, run in-process
@@ -3707,11 +2629,6 @@ WORKER;
 				'body' => 'Worker subprocess failed',
 				'headers' => array('Content-Type' => 'text/plain'),
 			);
-		}
-		// Decode base64-encoded body from wire protocol
-		if (array_key_exists('body_b64', $response)) {
-			$response['body'] = base64_decode($response['body_b64']);
-			unset($response['body_b64']);
 		}
 
 		Q_WebServer_Headers::processResponse($client, $response, $parsed['headers']);
@@ -3939,7 +2856,15 @@ WORKER;
 		$headers['Content-Length'] = strlen($body);
 		$headers['Connection'] = 'close';
 
-		$reason = Q_WebServer::statusText($status);
+		static $reasons = array(
+			200=>'OK', 201=>'Created', 204=>'No Content',
+			301=>'Moved Permanently', 302=>'Found', 304=>'Not Modified',
+			400=>'Bad Request', 401=>'Unauthorized', 403=>'Forbidden',
+			404=>'Not Found', 405=>'Method Not Allowed',
+			413=>'Payload Too Large', 500=>'Internal Server Error',
+			502=>'Bad Gateway', 503=>'Service Unavailable', 504=>'Gateway Timeout',
+		);
+		$reason = $reasons[$status] ?? 'OK';
 		$out = "HTTP/1.1 $status $reason\r\n";
 		foreach ($headers as $k => $v) {
 			foreach ((array) $v as $__v) $out .= "$k: $__v\r\n";
@@ -4132,17 +3057,7 @@ WORKER;
 				} else {
 					$body = file_get_contents($fsPath);
 					// Inject agent discovery comment into static HTML before compression
-					$body = self::injectAgentComment($body, $contentType, $parsed);
-					// Inject client metrics script into static HTML before compression
-					if (class_exists('Q_WebServer_ClientMetrics', false)
-						&& Q_WebServer_ClientMetrics::enabled()
-					) {
-						$body = Q_WebServer_ClientMetrics::injectScript($body, $contentType, $reqHeaders);
-					}
-					// Inject SafeScript browser runtime for DOM membrane
-					if (class_exists('Q_WebServer_SafeScript', false)) {
-						$body = Q_WebServer_SafeScript::injectBrowserRuntime($body, $contentType);
-					}
+					$body = self::injectAgentComment($body, $contentType, self::$lastParsed);
 					$body = Q_WebServer_Headers::maybeCompress($body, $contentType, $reqHeaders, $gzHeaders);
 				}
 				$out = "HTTP/1.1 200 OK\r\n" . $baseHeaders;
@@ -4159,17 +3074,7 @@ WORKER;
 		// ── Uncompressed — serve and cache ──
 		$body = file_get_contents($fsPath);
 		// Inject agent discovery comment into static HTML
-		$body = self::injectAgentComment($body, $contentType, $parsed);
-		// Inject client metrics script into static HTML
-		if (class_exists('Q_WebServer_ClientMetrics', false)
-			&& Q_WebServer_ClientMetrics::enabled()
-		) {
-			$body = Q_WebServer_ClientMetrics::injectScript($body, $contentType, $reqHeaders);
-		}
-		// Inject SafeScript browser runtime for DOM membrane
-		if (class_exists('Q_WebServer_SafeScript', false)) {
-			$body = Q_WebServer_SafeScript::injectBrowserRuntime($body, $contentType);
-		}
+		$body = self::injectAgentComment($body, $contentType, self::$lastParsed);
 		$size = strlen($body); // update size after any injection
 		$kaHead = "HTTP/1.1 200 OK\r\n" . $baseHeaders
 			. "Content-Length: $size\r\nConnection: keep-alive\r\n\r\n";
@@ -4420,24 +3325,15 @@ h1{font-size:18px;font-weight:600;padding:12px 0;border-bottom:2px solid #e9ecef
 .lightbox{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:1000;display:none;align-items:center;justify-content:center;flex-direction:column}
 .lightbox.open{display:flex}
 .lightbox img{max-width:90vw;max-height:70vh;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.4)}
-@property --ck1{syntax:'<color>';inherits:false;initial-value:#aaaaaa}
-@property --ck2{syntax:'<color>';inherits:false;initial-value:#d4d4d4}
-@keyframes ck-animate{0%,100%{--ck1:#aaaaaa;--ck2:#d4d4d4}25%{--ck1:#a8aab2;--ck2:#d2d4de}75%{--ck1:#aab0aa;--ck2:#d4ded4}}
-.lightbox img.lb-checker{animation:ck-animate 8s ease-in-out infinite;background-image:linear-gradient(45deg,var(--ck1) 25%,transparent 25%,transparent 75%,var(--ck1) 75%),linear-gradient(45deg,var(--ck1) 25%,var(--ck2) 25%,var(--ck2) 75%,var(--ck1) 75%);background-size:20px 20px;background-position:0 0,10px 10px}
 .lightbox .close{position:absolute;top:16px;right:20px;color:#fff;font-size:28px;cursor:pointer;opacity:.7;background:none;border:none}
 .lightbox .close:hover{opacity:1}
 .lightbox .meta{color:#fff;text-align:center;padding:16px;max-width:500px}
 .lightbox .meta h3{font-size:16px;margin-bottom:8px;font-weight:500}
 .lightbox .meta .dims{color:#adb5bd;font-size:13px;margin-bottom:12px}
-.lb-dl{display:flex;flex-direction:column;align-items:center;gap:10px;margin-top:4px}
-.lb-dim-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center}
-.lb-dl select,.lb-dl input[type=number]{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.25);padding:5px 8px;border-radius:6px;font-size:12px;cursor:pointer}
-.lb-dl select option{background:#222;color:#fff}
-.lb-x{color:rgba(255,255,255,.5);font-size:14px;user-select:none}
-.lb-btn{background:#1971c2;color:#fff;border:none;padding:7px 22px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;transition:background .15s}
-.lb-btn:hover{background:#1562a5}
-.lb-dl input[type=number]{width:76px;text-align:center}
-.lb-dl .hidden{display:none}
+.lightbox .sizes{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.lightbox .sizes a{background:rgba(255,255,255,.15);color:#fff;padding:4px 12px;border-radius:20px;font-size:12px;text-decoration:none;transition:background .15s}
+.lightbox .sizes a:hover{background:rgba(255,255,255,.3)}
+.lightbox .sizes a.orig{background:rgba(25,113,194,.6)}
 .sidebar h2{font-size:13px;font-weight:600;color:#868e96;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px}
 .tree-item{display:block;padding:4px 8px;font-size:13px;color:#495057;text-decoration:none;border-radius:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tree-item:hover{background:#f1f3f5}
@@ -4499,17 +3395,7 @@ h1{font-size:18px;font-weight:600;padding:12px 0;border-bottom:2px solid #e9ecef
   <div class="meta">
     <h3 id="lb-name"></h3>
     <div class="dims" id="lb-dims"></div>
-    <div class="lb-dl">
-      <select id="lb-fmt"></select>
-      <div class="lb-dim-row">
-        <select id="lb-w" onchange="lbWchanged()"></select>
-        <input type="number" id="lb-cw" class="hidden" min="1" max="8192" oninput="lbCWinput()">
-        <span class="lb-x">×</span>
-        <select id="lb-h" onchange="lbHchanged()"></select>
-        <input type="number" id="lb-ch" class="hidden" min="1" max="8192" oninput="lbCHinput()">
-      </div>
-      <button class="lb-btn" onclick="lbDownload()">⬇ Download</button>
-    </div>
+    <div class="sizes" id="lb-sizes"></div>
   </div>
 </div>
 
@@ -4688,211 +3574,44 @@ function setView(v) {
   document.getElementById('btn-grid').className = v === 'grid' ? 'active' : '';
 }
 
-// ── Lightbox state ──────────────────────────────────────────────────────────
-var _lbImg = null;
-var _lbNatW = 0;
-var _lbNatH = 0;
-var _lbCustomW = 0;
-var _lbCustomH = 0;
-try { _lbCustomW = parseInt(localStorage.getItem('lb_cw')) || 0; } catch(e) {}
-try { _lbCustomH = parseInt(localStorage.getItem('lb_ch')) || 0; } catch(e) {}
-
-function _lbDimOptions(natDim, customVal) {
-  var presets = [320, 640, 1024];
-  var opts = '';
-  for (var i = 0; i < presets.length; i++) {
-    opts += '<option value="' + presets[i] + '">' + presets[i] + 'px</option>';
-  }
-  opts += '<option value="0">Original (' + (natDim || '?') + 'px)</option>';
-  opts += '<option value="c">Custom…' + (customVal ? ' (' + customVal + 'px)' : '') + '</option>';
-  return opts;
-}
-
 function openLightbox(i) {
   var img = images[i];
-  _lbImg = img;
-  _lbNatW = img.width || 0;
-  _lbNatH = img.height || 0;
+  var lb = document.getElementById('lightbox');
   document.getElementById('lb-img').src = img.href;
   document.getElementById('lb-name').textContent = img.name;
-  document.getElementById('lb-dims').textContent = _lbNatW
-    ? _lbNatW + ' \xd7 ' + _lbNatH + ' \xb7 ' + img.size
-    : img.size;
-
-  // Format selector — default to image's own extension
-  var fmtSel = document.getElementById('lb-fmt');
-  var e = (img.ext || '').toLowerCase();
-  document.getElementById('lb-img').classList.toggle('lb-checker', e === 'png' || e === 'webp' || e === 'gif');
-  fmtSel.innerHTML = '<option value="png">PNG</option><option value="webp">WebP</option><option value="jpg">JPEG</option>';
-  fmtSel.value = (e === 'jpg' || e === 'jpeg') ? 'jpg' : (e === 'webp' ? 'webp' : 'png');
-
-  // Width / height selectors — default to Original
-  var wSel = document.getElementById('lb-w');
-  var hSel = document.getElementById('lb-h');
-  var cwIn = document.getElementById('lb-cw');
-  var chIn = document.getElementById('lb-ch');
-  wSel.innerHTML = _lbDimOptions(_lbNatW, _lbCustomW);
-  hSel.innerHTML = _lbDimOptions(_lbNatH, _lbCustomH);
-  wSel.value = '0'; hSel.value = '0';
-  _lbShow(wSel, cwIn, true);
-  _lbShow(hSel, chIn, true);
-
-  document.getElementById('lightbox').classList.add('open');
+  document.getElementById('lb-dims').textContent = img.width ? img.width + ' × ' + img.height + ' · ' + img.size : img.size;
+  var sizes = document.getElementById('lb-sizes');
+  sizes.innerHTML = '';
+  // Download size options
+  var widths = [320, 640, 1024, 1920];
+  widths.forEach(function(w) {
+    if (img.width && w >= img.width) return;
+    var a = document.createElement('a');
+    a.href = img.href + '?w=' + w;
+    a.download = img.name.replace(/\.[^.]+$/, '') + '-' + w + 'w.' + img.ext;
+    a.textContent = w + 'px';
+    sizes.appendChild(a);
+  });
+  // WebP version
+  if (img.ext !== 'webp' && img.ext !== 'svg') {
+    var a = document.createElement('a');
+    a.href = img.href.replace(/\.[^.]+$/, '.webp');
+    a.download = img.name.replace(/\.[^.]+$/, '.webp');
+    a.textContent = 'WebP';
+    sizes.appendChild(a);
+  }
+  // Original
+  var orig = document.createElement('a');
+  orig.href = img.href;
+  orig.download = img.name;
+  orig.className = 'orig';
+  orig.textContent = 'Original' + (img.width ? ' (' + img.width + 'px)' : '');
+  sizes.appendChild(orig);
+  lb.classList.add('open');
 }
-
 function closeLightbox(e) {
   if (e && e.target !== document.getElementById('lightbox') && e.target !== document.querySelector('.close')) return;
   document.getElementById('lightbox').classList.remove('open');
-}
-
-// Show/hide the select vs. the custom number input
-function _lbShow(sel, inp, showSel) {
-  if (showSel) { sel.classList.remove('hidden'); inp.classList.add('hidden'); }
-  else { sel.classList.add('hidden'); inp.classList.remove('hidden'); }
-}
-
-// Width select changed
-function lbWchanged() {
-  var wSel = document.getElementById('lb-w');
-  var cwIn = document.getElementById('lb-cw');
-  if (wSel.value === 'c') {
-    cwIn.value = _lbCustomW || _lbNatW || '';
-    _lbShow(wSel, cwIn, false);
-    cwIn.focus(); cwIn.select();
-    _lbSyncH(_lbCustomW || _lbNatW);
-  } else {
-    _lbSyncH(wSel.value === '0' ? _lbNatW : parseInt(wSel.value));
-  }
-}
-// Width custom input typed
-function lbCWinput() {
-  var cwIn = document.getElementById('lb-cw');
-  var w = parseInt(cwIn.value) || 0;
-  if (w > 0) {
-    _lbCustomW = w;
-    try { localStorage.setItem('lb_cw', w); } catch(e2) {}
-    var wSel = document.getElementById('lb-w');
-    for (var j = 0; j < wSel.options.length; j++) {
-      if (wSel.options[j].value === 'c') wSel.options[j].text = 'Custom… (' + w + 'px)';
-    }
-  }
-  _lbSyncH(w || _lbNatW);
-}
-// Height select changed
-function lbHchanged() {
-  var hSel = document.getElementById('lb-h');
-  var chIn = document.getElementById('lb-ch');
-  if (hSel.value === 'c') {
-    chIn.value = _lbCustomH || _lbNatH || '';
-    _lbShow(hSel, chIn, false);
-    chIn.focus(); chIn.select();
-    _lbSyncW(_lbCustomH || _lbNatH);
-  } else {
-    _lbSyncW(hSel.value === '0' ? _lbNatH : parseInt(hSel.value));
-  }
-}
-// Height custom input typed
-function lbCHinput() {
-  var chIn = document.getElementById('lb-ch');
-  var h = parseInt(chIn.value) || 0;
-  if (h > 0) {
-    _lbCustomH = h;
-    try { localStorage.setItem('lb_ch', h); } catch(e2) {}
-    var hSel = document.getElementById('lb-h');
-    for (var j = 0; j < hSel.options.length; j++) {
-      if (hSel.options[j].value === 'c') hSel.options[j].text = 'Custom… (' + h + 'px)';
-    }
-  }
-  _lbSyncW(h || _lbNatH);
-}
-
-// Sync height from a given width, maintaining aspect ratio
-function _lbSyncH(w) {
-  if (!_lbNatW || !_lbNatH || !w) return;
-  _lbApplyH(Math.round(_lbNatH * w / _lbNatW));
-}
-// Sync width from a given height, maintaining aspect ratio
-function _lbSyncW(h) {
-  if (!_lbNatW || !_lbNatH || !h) return;
-  _lbApplyW(Math.round(_lbNatW * h / _lbNatH));
-}
-
-function _lbApplyH(h) {
-  var hSel = document.getElementById('lb-h');
-  var chIn = document.getElementById('lb-ch');
-  var presets = [320, 640, 1024];
-  if (h === _lbNatH) {
-    hSel.value = '0'; _lbShow(hSel, chIn, true);
-  } else if (presets.indexOf(h) >= 0) {
-    hSel.value = h; _lbShow(hSel, chIn, true);
-  } else {
-    _lbCustomH = h;
-    try { localStorage.setItem('lb_ch', h); } catch(e2) {}
-    for (var j = 0; j < hSel.options.length; j++) {
-      if (hSel.options[j].value === 'c') hSel.options[j].text = 'Custom… (' + h + 'px)';
-    }
-    chIn.value = h; _lbShow(hSel, chIn, false);
-  }
-}
-function _lbApplyW(w) {
-  var wSel = document.getElementById('lb-w');
-  var cwIn = document.getElementById('lb-cw');
-  var presets = [320, 640, 1024];
-  if (w === _lbNatW) {
-    wSel.value = '0'; _lbShow(wSel, cwIn, true);
-  } else if (presets.indexOf(w) >= 0) {
-    wSel.value = w; _lbShow(wSel, cwIn, true);
-  } else {
-    _lbCustomW = w;
-    try { localStorage.setItem('lb_cw', w); } catch(e2) {}
-    for (var j = 0; j < wSel.options.length; j++) {
-      if (wSel.options[j].value === 'c') wSel.options[j].text = 'Custom… (' + w + 'px)';
-    }
-    cwIn.value = w; _lbShow(wSel, cwIn, false);
-  }
-}
-
-// Download — resize via canvas (client-side), no server round-trip needed
-function lbDownload() {
-  var img = _lbImg;
-  if (!img) return;
-  var wSel = document.getElementById('lb-w');
-  var hSel = document.getElementById('lb-h');
-  var cwIn = document.getElementById('lb-cw');
-  var chIn = document.getElementById('lb-ch');
-  var fmt  = document.getElementById('lb-fmt').value;
-  var mime = fmt === 'jpg' ? 'image/jpeg' : (fmt === 'webp' ? 'image/webp' : 'image/png');
-
-  var dstW = wSel.classList.contains('hidden')
-    ? (parseInt(cwIn.value) || _lbNatW || 0)
-    : (wSel.value === '0' ? _lbNatW : parseInt(wSel.value));
-  var dstH = hSel.classList.contains('hidden')
-    ? (parseInt(chIn.value) || _lbNatH || 0)
-    : (hSel.value === '0' ? _lbNatH : parseInt(hSel.value));
-
-  var imgEl = new Image();
-  imgEl.crossOrigin = 'anonymous';
-  imgEl.onload = function() {
-    var dw = dstW || imgEl.naturalWidth;
-    var dh = dstH || imgEl.naturalHeight;
-    var canvas = document.createElement('canvas');
-    canvas.width = dw; canvas.height = dh;
-    var ctx = canvas.getContext('2d');
-    ctx.drawImage(imgEl, 0, 0, dw, dh);
-    var base = img.name.replace(/\.[^.]+$/, '');
-    var suffix = (dw !== imgEl.naturalWidth) ? '-' + dw + 'w' : '';
-    var filename = base + suffix + '.' + fmt;
-    canvas.toBlob(function(blob) {
-      if (!blob) { alert('Could not generate image; try a different format.'); return; }
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = url; a.download = filename;
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      setTimeout(function() { URL.revokeObjectURL(url); }, 2000);
-    }, mime, 0.85);
-  };
-  imgEl.onerror = function() { alert('Could not load image for download.'); };
-  imgEl.src = img.href;
 }
 document.addEventListener('keydown', function(e) {
   if (e.key === 'Escape') closeLightbox();
@@ -5014,16 +3733,8 @@ HTML;
 		$_SERVER['REQUEST_TIME']      = time();
 		$_SERVER['REQUEST_TIME_FLOAT']= microtime(true);
 
-		// ── HTTPS detection (direct TLS or proxy header) ──
-		$isHttps = !empty(self::$tlsSocket);
-		$fwdProto = $parsed['headers']['x-forwarded-proto'] ?? '';
-		if (strtolower($fwdProto) === 'https') $isHttps = true;
-		// CloudFront
-		$cfProto = $parsed['headers']['cloudfront-forwarded-proto'] ?? '';
-		if (strtolower($cfProto) === 'https') $isHttps = true;
-		// Cloudflare
-		$cfVisitor = $parsed['headers']['cf-visitor'] ?? '';
-		if (strpos($cfVisitor, '"https"') !== false) $isHttps = true;
+		// The listener resolved trusted proxy metadata and the TLS state of this connection.
+		$isHttps = ($parsed['_scheme'] ?? 'http') === 'https';
 		$_SERVER['REQUEST_SCHEME']    = $isHttps ? 'https' : 'http';
 		$_SERVER['HTTPS']             = $isHttps ? 'on' : '';
 
@@ -5107,11 +3818,6 @@ HTML;
 		Q_WebServer_State::setInput($rawBody);
 		if (class_exists('Q_Request', false)) {
 			if (property_exists('Q_Request', 'input')) Q_Request::$input = $rawBody;
-		}
-
-		// Apply per-app sandbox (open_basedir + shell gate, no setuid in-process)
-		if (class_exists('Q_WebServer_Sandbox', false) && self::$currentHostConfig) {
-			Q_WebServer_Sandbox::apply(self::$currentHostConfig, rtrim(self::$rootDir, DS));
 		}
 
 		// Clear any stale headers and output from previous in-process requests,
@@ -5275,9 +3981,6 @@ HTML;
 			Q_WebServer_Compat::shutdown();
 		}
 
-		require_once __DIR__ . '/WebServer/State.php';
-		Q_WebServer_State::resetSession();
-
 		list($_SERVER, $_GET, $_POST, $_REQUEST, $_COOKIE) = $saved;
 
 		// Process Merkle cache headers (strips X-Q-Cache-* from response)
@@ -5306,160 +4009,25 @@ HTML;
 
 	static function parseRequest($raw)
 	{
-		$headerEnd = strpos($raw, "\r\n\r\n");
-		$headerBlock = substr($raw, 0, $headerEnd);
-		$body = substr($raw, $headerEnd + 4);
+		return self::parsedFrame(Q_WebServer_HttpFraming::inspect($raw, self::$maxPostSize, true));
+	}
 
-		// Trim body to Content-Length if present (prevents pipelined
-		// request data from bleeding into this request's body)
-		if (preg_match('/content-length:\s*(\d+)/i', $headerBlock, $_clm)) {
-			$cl = (int) $_clm[1];
-			if (strlen($body) > $cl) {
-				$body = substr($body, 0, $cl);
-			}
+	private static function parsedFrame($frame)
+	{
+		if ($frame['error'] || !$frame['complete']) {
+			return array('method'=>'GET', 'uri'=>'/', 'path'=>'/', 'query'=>'',
+				'headers'=>array(), 'body'=>'', 'httpVersion'=>'1.0',
+				($frame['flag'] ?? '_malformed')=>true, '_framingStatus'=>$frame['error'] ?: 400);
 		}
-
-		// Fast request line parse
-		$rlEnd = strpos($headerBlock, "\r\n");
-		$requestLine = $rlEnd !== false ? substr($headerBlock, 0, $rlEnd) : $headerBlock;
-
-		if (!preg_match('#^(\w+)\s+([^\s]+)\s+HTTP/(\d\.\d)#', $requestLine, $m)) {
-			return array(
-				'method' => 'GET', 'uri' => '/', 'path' => '/',
-				'query' => '', 'headers' => array(), 'body' => '',
-				'httpVersion' => '1.0', '_malformed' => true
-			);
-		}
-
-		// Issue #1: HTTP methods are case-sensitive per RFC 9110 §9.1.
-		// Standard methods are uppercase. We reject non-standard casing
-		// with 501 Not Implemented (same as nginx/Apache behavior).
-		$method = $m[1];
-		$knownMethods = array('GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS','TRACE','CONNECT');
-		if (!in_array($method, $knownMethods, true)) {
-			// Check if it's a known method with wrong case
-			if (in_array(strtoupper($method), $knownMethods, true)) {
-				return array(
-					'method' => $method, 'uri' => $m[2], 'path' => '/',
-					'query' => '', 'headers' => array(), 'body' => '',
-					'httpVersion' => $m[3], '_badMethod' => true
-				);
-			}
-			// Unknown method — allow it through (extensions are valid per RFC)
-		}
-
-		$uri = $m[2];
-		$httpVersion = $m[3];
-
-		// Fast path parsing — avoid parse_url for simple paths
+		$method = $frame['method']; $uri = $frame['uri']; $httpVersion = $frame['httpVersion'];
 		$qPos = strpos($uri, '?');
-		if ($qPos !== false) {
-			$path = urldecode(substr($uri, 0, $qPos));
-			$query = substr($uri, $qPos + 1);
-		} else {
-			$path = urldecode($uri);
-			$query = '';
-		}
-		// Collapse double slashes
-		if (strpos($path, '//') !== false) {
-			$path = preg_replace('#/+#', '/', $path);
-		}
-
-		// Issue #2: RFC-compliant header parsing
-		$headers = array();
-		$rawHeaders = array();
-		$hostCount = 0;
-		$pos = $rlEnd !== false ? $rlEnd + 2 : strlen($headerBlock);
-		$len = strlen($headerBlock);
-		while ($pos < $len) {
-			$nlPos = strpos($headerBlock, "\r\n", $pos);
-			if ($nlPos === false) $nlPos = $len;
-
-			// Check for continuation line (starts with SP or TAB) — obs-fold, RFC 9110 §5.2
-			$firstChar = $pos < $len ? $headerBlock[$pos] : '';
-			if (($firstChar === ' ' || $firstChar === "\t") && !empty($lastKey)) {
-				// Append to previous header value
-				$continuation = trim(substr($headerBlock, $pos, $nlPos - $pos), " \t");
-				$headers[$lastKey] .= ' ' . $continuation;
-				$pos = $nlPos + 2;
-				continue;
-			}
-
-			$colonPos = strpos($headerBlock, ':', $pos);
-			if ($colonPos !== false && $colonPos < $nlPos) {
-				$k = substr($headerBlock, $pos, $colonPos - $pos);
-
-				// Validate header name — must be a valid token (RFC 9110 §5.1)
-				// token = 1*tchar, tchar = letters, digits, !#$%&'*+-.^_`|~
-				if (!preg_match('/^[A-Za-z0-9!#$%&\'*+\-.^_`|~]+$/', $k)) {
-					// Invalid characters in header name → reject request
-					return array(
-						'method' => $method, 'uri' => $uri, 'path' => $path,
-						'query' => $query, 'headers' => array(), 'body' => '',
-						'httpVersion' => $httpVersion, '_badHeaders' => true
-					);
-				}
-
-				// Trim both sides: SP and HTAB only (RFC 9110 §5.5)
-				$v = trim(substr($headerBlock, $colonPos + 1, $nlPos - $colonPos - 1), " \t");
-
-				// Preserve raw header line with original case for getallheaders()
-				$rawHeaders[] = $k . ': ' . $v;
-
-				$k = strtolower($k);
-
-				// Duplicate header handling
-				if ($k === 'host') {
-					$hostCount++;
-					if ($hostCount > 1) {
-						// Multiple Host headers → reject (RFC 9110 §7.2, common attack vector)
-						return array(
-							'method' => $method, 'uri' => $uri, 'path' => $path,
-							'query' => $query, 'headers' => array(), 'body' => '',
-							'httpVersion' => $httpVersion, '_duplicateHost' => true
-						);
-					}
-				}
-
-				// RFC 9110 §5.3: multiple headers → combine with ", "
-				// Exceptions: Set-Cookie is special but that's a response header
-				if (isset($headers[$k])) {
-					$headers[$k] .= ', ' . $v;
-				} else {
-					$headers[$k] = $v;
-				}
-				$lastKey = $k;
-			}
-			$pos = $nlPos + 2;
-		}
-
-		// HTTP/1.0 defaults to Connection: close
-		if ($httpVersion === '1.0' && !isset($headers['connection'])) {
-			$headers['connection'] = 'close';
-		}
-
-		// Decode chunked transfer-encoding
-		if (isset($headers['transfer-encoding'])
-			&& stripos($headers['transfer-encoding'], 'chunked') !== false
-			&& $body
-		) {
-			$decoded = '';
-			$pos = 0;
-			while ($pos < strlen($body)) {
-				$nlPos = strpos($body, "\r\n", $pos);
-				if ($nlPos === false) break;
-				$chunkSize = hexdec(substr($body, $pos, $nlPos - $pos));
-				if ($chunkSize === 0) break;
-				$pos = $nlPos + 2;
-				$decoded .= substr($body, $pos, $chunkSize);
-				$pos += $chunkSize + 2; // skip chunk data + \r\n
-			}
-			$body = $decoded;
-			unset($headers['transfer-encoding']);
-			$headers['content-length'] = (string) strlen($body);
-		}
-
-		return compact('method', 'uri', 'path', 'query', 'headers', 'body', 'httpVersion', 'rawHeaders');
+		$path = urldecode($qPos === false ? $uri : substr($uri, 0, $qPos));
+		$query = $qPos === false ? '' : substr($uri, $qPos + 1);
+		if (strpos($path, '//') !== false) $path = preg_replace('#/+#', '/', $path);
+		$headers = $frame['headers']; $rawHeaders = $frame['rawHeaders']; $body = $frame['body'];
+		if ($httpVersion === '1.0' && !isset($headers['connection'])) $headers['connection'] = 'close';
+		return compact('method', 'uri', 'path', 'query', 'headers', 'body', 'httpVersion', 'rawHeaders')
+			+ array('_consumed'=>$frame['consumed']);
 	}
 
 	/**
@@ -5593,70 +4161,6 @@ HTML;
 	// ── Response helpers ─────────────────────────────────
 
 	/**
-	 * The config files merged into Q_Config at startup and on reload.
-	 *
-	 * The panel writes its settings (domains served, apps, cache) to
-	 * Q_WebServer_Panel::panelConfigPath(), which is under APP_DIR or the data
-	 * directory and is NOT necessarily "local/panel.json" relative to the
-	 * working directory the server was started from. Loading only the relative
-	 * path meant a domain set up in the panel worked until the server was
-	 * restarted, and then fell back to the welcome page. Both are included here,
-	 * de-duplicated by real path.
-	 *
-	 * @method configFileList
-	 * @static
-	 * @private
-	 * @return {array} Paths of the existing files, in merge order
-	 */
-	private static function configFileList()
-	{
-		$candidates = array('local/app.json', 'local/panel.json', 'config/app.json');
-		if (class_exists('Q_WebServer_Panel', true)
-			&& method_exists('Q_WebServer_Panel', 'panelConfigPath')
-		) {
-			try {
-				$candidates[] = Q_WebServer_Panel::panelConfigPath();
-			} catch (Exception $e) {
-			}
-		}
-		$out = array();
-		$seen = array();
-		foreach ($candidates as $c) {
-			if (!is_string($c) || $c === '' || !is_file($c)) continue;
-			$real = realpath($c) ?: $c;
-			if (isset($seen[$real])) continue;
-			$seen[$real] = true;
-			$out[] = $c;
-		}
-		return $out;
-	}
-
-	/**
-	 * Normalize panel.json config before merging into Q_Config.
-	 * Panel.json stores 'domains' at the top level, but routing
-	 * expects them at Q.webserver.domains. This moves them.
-	 * @method normalizePanelConfig
-	 * @static
-	 * @private
-	 * @param {array} &$data Config data (modified in place)
-	 */
-	private static function normalizePanelConfig(&$data)
-	{
-		if (!empty($data['domains']) && is_array($data['domains'])) {
-			// Move flat 'domains' to Q.webserver.domains
-			if (!isset($data['Q'])) $data['Q'] = array();
-			if (!isset($data['Q']['webserver'])) $data['Q']['webserver'] = array();
-			if (!isset($data['Q']['webserver']['domains'])) {
-				$data['Q']['webserver']['domains'] = array();
-			}
-			foreach ($data['domains'] as $name => $conf) {
-				$data['Q']['webserver']['domains'][$name] = $conf;
-			}
-			unset($data['domains']);
-		}
-	}
-
-	/**
 	 * Make phpinfo() output presentable.
 	 *
 	 * The CLI-family SAPIs, phpmicro among them, make phpinfo() emit plain
@@ -5674,69 +4178,6 @@ HTML;
 		return Q_WebServer_PhpInfo::render($out);
 	}
 
-	/**
-	 * Default security headers applied to every response.
-	 * Override via Q.webserver.securityHeaders config. Set a header to
-	 * false or null to suppress it. The defaults follow OWASP recommendations.
-	 * @property $securityHeaders
-	 * @static
-	 */
-	static $securityHeaders = null;
-
-	/**
-	 * Build the security-headers string once (lazy, cached).
-	 * @method securityHeaderString
-	 * @static
-	 * @return string Pre-built "\r\n"-terminated header lines (empty string if all suppressed)
-	 */
-	static function securityHeaderString()
-	{
-		static $cached = null;
-		if ($cached !== null) return $cached;
-
-		$defaults = array(
-			'X-Content-Type-Options' => 'nosniff',
-			'X-Frame-Options' => 'SAMEORIGIN',
-			'Referrer-Policy' => 'strict-origin-when-cross-origin',
-			'Permissions-Policy' => 'camera=(), microphone=(), geolocation=()',
-		);
-		// HSTS is only added when the server is actually serving HTTPS,
-		// to avoid locking out plain-HTTP dev setups.
-		if (self::$httpsPort) {
-			$defaults['Strict-Transport-Security'] = 'max-age=63072000; includeSubDomains';
-		}
-
-		$overrides = Q_Config::get('Q', 'webserver', 'securityHeaders', array());
-		$merged = array_merge($defaults, $overrides);
-
-		$out = '';
-		foreach ($merged as $k => $v) {
-			if ($v === false || $v === null || $v === '') continue;
-			$out .= "$k: $v\r\n";
-		}
-		$cached = $out;
-		return $cached;
-	}
-
-	/**
-	 * Connection facts the relay routes need: the socket peer (for the trusted-proxy check), the
-	 * client IP after proxy resolution, and whether this connection arrived on the TLS listener.
-	 */
-	private static function relayRouteContext($client, $parsed)
-	{
-		$key = (int) $client;
-		$direct = self::$clientInfo[$key]['ip'] ?? ($parsed['clientIp'] ?? '');
-		$tls = false;
-		if (self::$tlsSocket) {
-			$local = @stream_socket_get_name($client, false);
-			$listen = @stream_socket_get_name(self::$tlsSocket, false);
-			if ($local && $listen) {
-				$tls = substr(strrchr($local, ':'), 1) === substr(strrchr($listen, ':'), 1);
-			}
-		}
-		return array('directIp' => $direct, 'clientIp' => $parsed['clientIp'] ?? $direct, 'isTls' => $tls);
-	}
-
 	/** What the welcome page needs to know about this request; read by src/Q/welcome.php. */
 	public static $welcome = array();
 
@@ -5749,16 +4190,14 @@ HTML;
 	 * @method renderWelcome
 	 * @static
 	 * @param {array} $parsed The parsed request
-	 * @param {string} $reason 'default', 'unclaimed' (no app for this domain), 'empty' (an app with no index file) or 'nobranch' (a subdomain of an app's domain with no branch of that name)
-	 * @param {array} $extra More context for the page: for 'nobranch', 'sub' and 'main'
+	 * @param {string} $reason 'default', 'unclaimed' (no app for this domain) or 'empty' (an app with no index file)
 	 * @return {string} HTML
 	 */
-	static function renderWelcome($parsed, $reason = 'default', $extra = array())
+	static function renderWelcome($parsed, $reason = 'default')
 	{
 		$host = preg_replace('/:\d+$/', '', $parsed['headers']['host'] ?? 'localhost');
-		$ctx = array('reason' => $reason, 'host' => $host, 'branch' => null) + $extra;
+		$ctx = array('reason' => $reason, 'host' => $host, 'branch' => null);
 		$b = $parsed['_branchRecord'] ?? null;
-		if ($b && empty($b['name']) && !empty($parsed['_branch'])) $b['name'] = $parsed['_branch'];
 		if ($b && !empty($b['name'])) {
 			$main = $b['appHost'] ?? '';
 			if ($main === '' && !empty($b['subdomain']) && strpos($host, $b['subdomain'] . '.') === 0) {
@@ -5849,10 +4288,11 @@ HTML;
 	}
 
 	/**
-	 * Whether the default web root has something to serve at "/": an index file.
-	 * @method defaultRootHasSite
+	 * Whether a Host header is a domain name (not localhost, not an IP address).
+	 * @method isDomainName
 	 * @static
 	 * @private
+	 * @param {string} $host
 	 * @return {boolean}
 	 */
 	private static function isDomainName($host)
@@ -5863,63 +4303,47 @@ HTML;
 		return strpos($host, '.') !== false;
 	}
 
-	private static function defaultRootHasSite()
-	{
-		foreach (array('index.php', 'index.html', 'index.htm') as $f) {
-			if (is_file(self::$rootDir . $f)) return true;
-		}
-		return false;
-	}
-
 	static function sendResponse($client, $status, $body, $type = 'text/plain; charset=utf-8', $extra = array())
 	{
+		static $reasons = array(
+			200=>'OK', 301=>'Moved Permanently', 304=>'Not Modified',
+			302=>'Found', 400=>'Bad Request', 401=>'Unauthorized',403=>'Forbidden',404=>'Not Found',405=>'Method Not Allowed',409=>'Conflict',415=>'Unsupported Media Type',
+			413=>'Payload Too Large', 429=>'Too Many Requests',
+			431=>'Request Header Fields Too Large',
+			500=>'Internal Server Error', 502=>'Bad Gateway'
+		);
 		self::$lastStatus = $status;
 		self::$lastBody = $body;
-
-		// For error statuses with plain-text bodies, upgrade to styled HTML
-		// error page (supports user overrides via errors/$code.php|html).
-		if ($status >= 400 && $type === 'text/plain; charset=utf-8'
-			&& !isset($extra['_skipErrorPage'])
-		) {
-			$body = self::renderErrorPage($status, (string) $body);
-			$type = 'text/html; charset=utf-8';
-		}
-		unset($extra['_skipErrorPage']);
-
 		$body = (string) $body;
-
-		// Inject client metrics script into HTML responses
-		if ($status === 200
-			&& class_exists('Q_WebServer_ClientMetrics', false)
-			&& Q_WebServer_ClientMetrics::enabled()
-		) {
-			$body = Q_WebServer_ClientMetrics::injectScript($body, $type);
+		// Inject agent discovery comment into HTML responses
+		if (stripos($type, 'text/html') !== false) {
+			$body = self::injectAgentComment($body, $type, self::$lastParsed ?? array());
 		}
-		// Inject SafeScript browser runtime for DOM membrane
-		if ($status === 200 && class_exists('Q_WebServer_SafeScript', false)) {
-			$body = Q_WebServer_SafeScript::injectBrowserRuntime($body, $type);
-		}
-
 		self::$lastBytes = strlen($body);
 		static $serverTag = null;
 		if ($serverTag === null) {
 			$serverTag = 'QbixServer/' . (defined('QBIX_SERVER_VERSION') ? QBIX_SERVER_VERSION : '1.0');
 		}
-		$conn = $extra['Connection'] ?? 'keep-alive';
+		$conn=strtolower((string)($extra['Connection']??'keep-alive'));
+        if (!in_array($conn,array('close','keep-alive'),true)) $conn='close';
+        $type=str_replace(array("\r","\n","\0"),'',(string)$type);
 		unset($extra['Connection']);
-		$out = "HTTP/1.1 $status " . (Q_WebServer::statusText($status))
+		$out = "HTTP/1.1 $status " . ($reasons[$status] ?? 'OK')
 			. "\r\nServer: $serverTag"
 			. "\r\nContent-Type: $type\r\nContent-Length: " . strlen($body)
-			. "\r\nConnection: $conn\r\n"
-			. self::securityHeaderString();
-		foreach ($extra as $k => $v) $out .= "$k: $v\r\n";
+			. "\r\nConnection: $conn\r\n";
+		foreach ($extra as $k=>$v) {
+            if (in_array(strtolower($k),array('content-length','transfer-encoding','connection','content-type','server'),true)) continue;
+            $out.=Q_WebServer_Headers::headerLines($k,$v);
+        }
 		self::writeAll($client, $out . "\r\n" . $body);
 	}
 
 	static function sendRedirect($client, $loc, $permanent = false) {
 		$code = $permanent ? 301 : 302;
 		$text = $permanent ? 'Moved Permanently' : 'Found';
-		self::writeAll($client, "HTTP/1.1 $code $text\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+		$loc=str_replace(array("\r","\n","\0"),'',(string)$loc);
+        self::writeAll($client, "HTTP/1.1 $code $text\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 		self::$lastStatus = $code;
 	}
 
@@ -5940,58 +4364,6 @@ HTML;
 	 * @param {string} $path The requested path (for display)
 	 * @return {string} HTML
 	 */
-	/**
-	 * Render a lightweight page for branch subdomains that have no index file.
-	 * Shows the branch name and a hint to upload an index.html.
-	 */
-	static function renderBranchNoIndex($branchName)
-	{
-		$panelUrl = '/Q/panel';
-		$filesUrl = '/Q/files';
-		return <<<HTML
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex">
-<title>{$branchName}</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8f9fb;color:#1a1d23}
-.card{background:#fff;border-radius:16px;box-shadow:0 4px 24px rgba(0,0,0,.08);padding:48px 40px;max-width:440px;width:100%;text-align:center}
-.icon{font-size:48px;margin-bottom:16px}
-h1{font-size:1.3rem;margin-bottom:8px;font-weight:700}
-p{color:#666;font-size:.95rem;line-height:1.5;margin-bottom:16px}
-code{background:#f0f1f4;padding:2px 8px;border-radius:4px;font-size:.88rem}
-.btns{display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap}
-a.btn{text-decoration:none;padding:10px 20px;border-radius:8px;font-size:.9rem;font-weight:600;transition:all .2s}
-.btn-primary{background:#4a90e2;color:#fff}.btn-primary:hover{background:#3a7fd2}
-.btn-ghost{background:#f0f1f4;color:#333}.btn-ghost:hover{background:#e4e6ea}
-@media(prefers-color-scheme:dark){
-  body{background:#0e1117}
-  .card{background:#1a1f2c;box-shadow:0 4px 24px rgba(0,0,0,.3)}
-  h1{color:#e6edf3}p{color:#8b949e}
-  code{background:#252b3b;color:#79c0ff}
-  .btn-ghost{background:#252b3b;color:#c9d1d9}.btn-ghost:hover{background:#30363d}
-}
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="icon">🌱</div>
-  <h1>Branch: {$branchName}</h1>
-  <p>This branch is live but doesn't have an <code>index.html</code> or <code>index.php</code> yet.</p>
-  <p>Upload one through the file manager or push it from your local environment.</p>
-  <div class="btns">
-    <a href="{$filesUrl}" class="btn btn-primary">📁 Open Files</a>
-    <a href="{$panelUrl}" class="btn btn-ghost">⚙ Panel</a>
-  </div>
-</div>
-</body>
-</html>
-HTML;
-	}
-
 	static function renderErrorPage($code, $path = '')
 	{
 		$safe = htmlspecialchars($path, ENT_QUOTES);
@@ -6011,21 +4383,29 @@ HTML;
 			}
 		}
 
-		// Built-in error pages — localized via Q_Text
-		$text = Q_Text::get('Q/server');
-		$titles = $text['errors']['titles'] ?? array();
-		$messages = $text['errors']['messages'] ?? array();
+		// Built-in error pages
+		$titles = array(
+			403 => 'Forbidden',
+			404 => 'Not Found',
+			413 => 'Payload Too Large',
+			429 => 'Too Many Requests',
+			500 => 'Server Error',
+			502 => 'Bad Gateway',
+			503 => 'Service Unavailable',
+		);
+		$messages = array(
+			403 => 'You don\'t have permission to access this resource.',
+			404 => "The page <code>{$safe}</code> could not be found.",
+			413 => 'The request body exceeds the maximum allowed size.',
+			429 => 'Please slow down and try again later.',
+			500 => 'Something went wrong. The server encountered an internal error.',
+			502 => 'The server received an invalid response from an upstream server.',
+			503 => 'The server is temporarily unavailable. Please try again later.',
+		);
+		$title = $titles[$code] ?? 'Error';
+		$msg = $messages[$code] ?? 'An unexpected error occurred.';
 
-		$title = $titles[(string) $code] ?? ($titles['default'] ?? 'Error');
-		$rawMsg = $messages[(string) $code] ?? ($messages['default'] ?? 'An unexpected error occurred.');
-		$msg = Q_Text::interpolate($rawMsg, array('path' => $safe));
-
-		$backToHome = $text['errors']['backToHome'] ?? 'Back to home';
-		$serverName = $text['server']['name'] ?? 'Qbix Server';
-		$lang = Q_Text::$language ?: 'en';
-		$dir = in_array($lang, array('ar', 'he', 'fa', 'ur')) ? ' dir="rtl"' : '';
-
-		return '<!DOCTYPE html><html lang="' . $lang . '"' . $dir . '><head><meta charset="utf-8">'
+		return '<!DOCTYPE html><html><head><meta charset="utf-8">'
 			. '<meta name="viewport" content="width=device-width,initial-scale=1">'
 			. "<title>{$code} {$title}</title>"
 			. '<style>'
@@ -6050,20 +4430,15 @@ HTML;
 			. "<div class=\"n\">{$code}</div>"
 			. "<div class=\"t\">{$title}</div>"
 			. "<div class=\"m\">{$msg}</div>"
-			. '<div class="b"><a href="/">&#x2190; ' . htmlspecialchars($backToHome, ENT_QUOTES) . '</a></div>'
+			. '<div class="b"><a href="/">← Back to home</a></div>'
 			. ($code == 404 ? '<div class="f"><a href="/llms.txt" style="color:inherit">AI agents: see /llms.txt</a></div>' : '')
-			. '<div class="f">' . htmlspecialchars($serverName, ENT_QUOTES) . '</div>'
+			. '<div class="f">Qbix Server</div>'
 			. '</div></body></html>';
 	}
 
-	private static function render404($path)
-	{
-		return self::renderErrorPage(404, $path);
-	}
-
 	/**
-	 * Inject an HTML comment with AI-agent discovery links into the page's <head>.
-	 * Only modifies text/html responses; a no-op when disabled in config.
+	 * Inject an HTML comment pointing AI agents to the discovery documents.
+	 * Active by default; set Q.webserver.disableAgentComment = true to suppress.
 	 */
 	static function injectAgentComment($body, $type, $parsed = array())
 	{
@@ -6092,123 +4467,9 @@ HTML;
 		return $comment . "\n" . $body;
 	}
 
-	// ── Config validation ────────────────────────────────
-
-	/**
-	 * Known config keys under Q.webserver with their expected types.
-	 * Used by validateConfig() to warn on typos and invalid values.
-	 * @property $configSchema
-	 * @static
-	 */
-	private static $configSchema = array(
-		'port'               => 'integer',
-		'host'               => 'string',
-		'hosts'              => 'array',
-		'domains'            => 'array',
-		'socket'             => 'string',
-		'socketMode'         => 'string',
-		'extensions'         => 'array',
-		'postMaxSize'        => 'string',
-		'uploadMaxFilesize'  => 'string',
-		'maxFileUploads'     => 'integer',
-		'fileUploads'        => 'boolean',
-		'fileCache'          => 'array',
-		'branches'           => 'array',
-		'safephp'            => 'array',
-		'caja'               => 'array',
-		'boot'               => 'array',
-		'cgi'                => 'array',
-		'tls'                => 'array',
-		'preload'            => 'array',
-		'memoryLimit'        => 'integer',
-		'requestTimeout'     => 'integer',
-		'hotReload'          => 'boolean',
-		'quiet'              => 'boolean',
-		'metrics'            => 'array',
-		'maxConnections'     => 'integer',
-		'timeout'            => 'array',
-		'keepAlive'          => 'array',
-		'rateLimit'          => 'array',
-		'fallback'           => 'string',
-		'precompress'        => 'array',
-		'listing'            => 'array',
-		'accel'              => 'array',
-		'workers'            => 'integer',
-		'securityHeaders'    => 'array',
-		'clientMetrics'      => 'array',
-		'pool'               => 'array',
-		'panel'              => 'array',
-		'trust'              => 'array',
-		'log'                => 'array',
-		'watchdog'           => 'array',
-		'autohost'           => 'array',
-		'sockets'            => 'array',
-	);
-
-	/**
-	 * Validate the Q.webserver config block at startup. Warns to STDERR
-	 * on unknown keys (likely typos) and type mismatches (likely mistakes).
-	 * Does not throw — config errors are advisory, not fatal.
-	 *
-	 * @method validateConfig
-	 * @static
-	 */
-	static function validateConfig()
+	private static function render404($path)
 	{
-		$ws = Q_Config::get('Q', 'webserver', array());
-		if (!is_array($ws)) return;
-
-		foreach ($ws as $key => $value) {
-			if (!isset(self::$configSchema[$key])) {
-				fwrite(STDERR, "[config] Warning: unknown key Q.webserver.{$key}"
-					. " — possible typo? Ignoring.\n");
-				continue;
-			}
-
-			$expected = self::$configSchema[$key];
-			$actual = gettype($value);
-			// Coerce: JSON integers may come as strings, arrays may come as objects
-			if ($expected === 'integer' && is_numeric($value)) continue;
-			if ($expected === 'boolean' && is_bool($value)) continue;
-			if ($expected === 'boolean' && ($value === 0 || $value === 1)) continue;
-			if ($expected === 'string' && is_string($value)) continue;
-			if ($expected === 'array' && is_array($value)) continue;
-			if ($actual === $expected) continue;
-
-			fwrite(STDERR, "[config] Warning: Q.webserver.{$key} expects {$expected},"
-				. " got {$actual}. Using value anyway.\n");
-		}
-
-		// Validate specific sub-keys that matter
-		$rl = Q_Config::get('Q', 'webserver', 'rateLimit', array());
-		if (is_array($rl)) {
-			if (isset($rl['requests']) && (!is_numeric($rl['requests']) || $rl['requests'] < 1)) {
-				fwrite(STDERR, "[config] Warning: Q.webserver.rateLimit.requests"
-					. " must be a positive number.\n");
-			}
-			if (isset($rl['window']) && (!is_numeric($rl['window']) || $rl['window'] < 1)) {
-				fwrite(STDERR, "[config] Warning: Q.webserver.rateLimit.window"
-					. " must be a positive number of seconds.\n");
-			}
-		}
-
-		$ka = Q_Config::get('Q', 'webserver', 'keepAlive', array());
-		if (is_array($ka)) {
-			if (isset($ka['max']) && (!is_numeric($ka['max']) || $ka['max'] < 0)) {
-				fwrite(STDERR, "[config] Warning: Q.webserver.keepAlive.max"
-					. " must be a non-negative integer.\n");
-			}
-			if (isset($ka['timeout']) && (!is_numeric($ka['timeout']) || $ka['timeout'] < 0)) {
-				fwrite(STDERR, "[config] Warning: Q.webserver.keepAlive.timeout"
-					. " must be a non-negative number of seconds.\n");
-			}
-		}
-
-		$ml = Q_Config::get('Q', 'webserver', 'memoryLimit', null);
-		if ($ml !== null && (!is_numeric($ml) || $ml < 16)) {
-			fwrite(STDERR, "[config] Warning: Q.webserver.memoryLimit={$ml}"
-				. " seems too low (in MB). Minimum recommended: 64.\n");
-		}
+		return self::renderErrorPage(404, $path);
 	}
 
 	/**
@@ -6268,14 +4529,12 @@ main hr{border:none;border-top:1px solid #30363d;margin:24px 0}
 <script>
 var docTitles = {
   "README.md": "Overview",
-  "STARTING.md": "Getting Started",
   "why.md": "Why Not php-fpm?",
   "headers.md": "Server Headers",
   "http.md": "HTTP Mode",
   "websocket.md": "WebSocket & Rooms",
   "routing.md": "Routing",
   "framework.md": "PHP Framework",
-  "FRAMEWORKS.md": "Supported Frameworks",
   "configuration.md": "Configuration",
   "running.md": "Running & Building",
   "architecture.md": "Architecture",
@@ -6286,9 +4545,6 @@ var docTitles = {
   "mobile.md": "iOS & Android",
   "app-mode.md": "--app Mode & SAPI",
   "dashboard.md": "Dashboard & Panel",
-  "COLLABORATION.md": "AI Collaboration",
-  "METRICS.md": "Client Metrics",
-  "AUTOHOST.md": "Auto-Hosting",
   "deploy.md": "Deploy & Federation",
   "api-discovery.md": "API Discovery",
   "compatibility.md": "Compatibility",
@@ -6305,9 +4561,9 @@ async function init() {
   var nav = document.getElementById("nav-links");
   var html = "";
   if (r.hasReadme) html += \'<a href="#README.md" onclick="load(\\\'README.md\\\');return false">Overview</a>\';
-  var sections = {"Getting Started":["STARTING.md","why.md","running.md","configuration.md"],
-    "Features":["headers.md","static-files.md","images.md","http.md","websocket.md","routing.md","framework.md","FRAMEWORKS.md","Mesh.md","sync.md","mobile.md"],
-    "Operations":["architecture.md","dashboard.md","COLLABORATION.md","METRICS.md","AUTOHOST.md","deploy.md","api-discovery.md"],
+  var sections = {"Getting Started":["why.md","running.md","configuration.md"],
+    "Features":["headers.md","static-files.md","images.md","http.md","websocket.md","routing.md","framework.md","Mesh.md","sync.md","mobile.md"],
+    "Operations":["architecture.md","dashboard.md","deploy.md","api-discovery.md"],
     "Reference":["compatibility.md","app-mode.md","BENCHMARKS.md","reset.md","TestResults.md","roadmap.md","license.md"]};
   for (var sec in sections) {
     html += "<h2>"+sec+"</h2>";
@@ -6483,12 +4739,10 @@ init();
 		$cacheKey = self::$rootDir . $urlPath;
 		if (isset($pathCache[$cacheKey])) {
 			$cached = $pathCache[$cacheKey];
-			if ($cached !== null && file_exists($cached)) {
-				// Fast path: cached path still exists
+			// Quick mtime check for invalidation (cheaper than realpath)
+			if ($cached === null || file_exists($cached)) {
 				return $cached;
 			}
-			// Either null (file was absent when last checked) or stale (deleted since).
-			// Re-resolve from disk so newly-added files are found promptly.
 			unset($pathCache[$cacheKey]);
 		}
 
@@ -6577,10 +4831,7 @@ init();
 			unset(self::$timeoutWatchers[$key]);
 		}
 		if (isset(self::$clients[$key])) {
-			// PHP 8: @ no longer suppresses TypeError, so guard before fclose()
-			if (is_resource(self::$clients[$key])) {
-				@fclose(self::$clients[$key]);
-			}
+			@fclose(self::$clients[$key]);
 			unset(self::$clients[$key]);
 		}
 		unset(self::$buffers[$key], self::$clientInfo[$key],
@@ -6646,165 +4897,6 @@ init();
 			);
 		}
 	}
-
-	/**
-	 * Provision TLS certificates for all existing branch subdomains that
-	 * don't have a valid cert yet.  Called once at startup.
-	 *
-	 * @param string $certDir  Base cert directory (e.g. "local/certs")
-	 * @param string $email    ACME contact email
-	 * @param bool   $staging  Use LE staging environment
-	 * @param string $host     Bind address for TLS listener
-	 * @param int    $httpsPort
-	 */
-	private static function provisionBranchCerts($certDir, $email, $staging, $host, $httpsPort)
-	{
-		$branches = Q_WebServer_Branch::listBranches();
-		if (empty($branches)) return;
-
-		foreach ($branches as $branchKey => $record) {
-			$subdomain = $record['subdomain'] ?? null;
-			$appHost = $record['appHost'] ?? null;
-			if (!$subdomain || !$appHost) continue;
-
-			$fqdn = $subdomain . '.' . $appHost;
-			$certPath = rtrim($certDir, '/') . '/' . $fqdn . '/fullchain.pem';
-			$keyPath  = rtrim($certDir, '/') . '/' . $fqdn . '/privkey.pem';
-
-			// Skip if cert exists and is not due for renewal
-			if (!Q_WebServer_Acme::needsRenewal($certPath)) {
-				// Register existing cert in SNI map
-				self::registerDomainCert($fqdn, $certPath, $keyPath);
-				continue;
-			}
-
-			$action = is_file($certPath) ? 'Renewing' : 'Provisioning';
-			fwrite(STDERR, "  [ACME] {$action} branch cert for {$fqdn}...\n");
-
-			$startHost = $host;
-			$startHttpsPort = $httpsPort;
-			Q_WebServer_Acme::provisionAsync([$fqdn], $certDir, $email, $staging,
-				function ($result) use ($fqdn, $startHost, $startHttpsPort) {
-				if (!empty($result['success'])) {
-					fwrite(STDERR, "  [ACME] ✓ Branch cert ready for {$fqdn}\n");
-					self::registerDomainCert($fqdn, $result['cert'], $result['key']);
-					// Start TLS if it wasn't running yet
-					if (!self::$tlsSocket && is_file($result['cert']) && is_file($result['key'])) {
-						Q_WebServer_Certs::init($fqdn);
-						self::$httpsPort = $startHttpsPort ?: 443;
-						self::startTls($startHost, self::$httpsPort);
-					}
-				} else {
-					fwrite(STDERR, "  [ACME] ✗ Branch cert failed for {$fqdn}: " . ($result['error'] ?? 'unknown') . "\n");
-				}
-			}, 'acme', array('queue' => true));
-		}
-	}
-
-	/**
-	 * Check for pending branch cert marker files and provision certs.
-	 * Called on a 30-second timer from the parent event loop.
-	 *
-	 * Workers write marker files to $certDir/.pending/ when a branch is
-	 * created or its subdomain is changed.  This method reads them,
-	 * provisions the cert via ACME HTTP-01, registers it in the SNI map,
-	 * and removes the marker.
-	 *
-	 * @param string $certDir
-	 * @param string $email
-	 * @param bool   $staging
-	 * @param string $host
-	 * @param int    $httpsPort
-	 */
-	private static function checkPendingBranchCerts($certDir, $email, $staging, $host, $httpsPort)
-	{
-		$pendingDir = rtrim($certDir, '/') . '/.pending';
-		if (!is_dir($pendingDir)) return;
-
-		// A request that is still waiting for Let's Encrypt keeps the event loop turning, so this timer
-		// can fire again meanwhile; leave the markers to the request that is running.
-		if (Q_WebServer_Acme::busy()) return;
-
-		$markers = @scandir($pendingDir);
-		if (!$markers) return;
-
-		foreach ($markers as $marker) {
-			if ($marker === '.' || $marker === '..') continue;
-			$markerPath = $pendingDir . '/' . $marker;
-			if (!is_file($markerPath)) continue;
-
-			$fqdn = trim(explode("\n", file_get_contents($markerPath))[0]);
-			if (!$fqdn) {
-				@unlink($markerPath);
-				continue;
-			}
-
-			$certPath = rtrim($certDir, '/') . '/' . $fqdn . '/fullchain.pem';
-
-			// Skip if cert already exists and is valid
-			if (!Q_WebServer_Acme::needsRenewal($certPath)) {
-				$keyPath = rtrim($certDir, '/') . '/' . $fqdn . '/privkey.pem';
-				self::registerDomainCert($fqdn, $certPath, $keyPath);
-				@unlink($markerPath);
-				continue;
-			}
-
-			// Already being requested by a child, or the limit on parallel requests is reached:
-			// the marker stays, and the next turn of the timer looks again.
-			if (Q_WebServer_Acme::isPending($fqdn)) continue;
-			if (Q_WebServer_Acme::activeCount() >= 2) break;
-
-			fwrite(STDERR, "  [ACME] Provisioning branch cert for {$fqdn}...\n");
-			// A domain that nginx or Apache answers for cannot pass Let's Encrypt's check here; certbot does it
-			$parentHost = (string) substr($fqdn, strpos($fqdn, '.') + 1);
-			$viaCertbot = Q_WebServer_Certbot::wanted($parentHost);
-			$certbotOptions = array('root' => Q_Config::get('Q', 'webserver', 'domains', $parentHost, 'root', null));
-			$started = Q_WebServer_Acme::provisionAsync([$fqdn], $certDir, $email, $staging,
-				function ($result) use ($fqdn, $markerPath, $certDir, $host, $httpsPort, $viaCertbot) {
-
-				if ($result['success'] && $viaCertbot) {
-					// nginx holds the certificate and the TLS socket; nothing to register here
-					fwrite(STDERR, "  [ACME] ✓ Branch cert ready for {$fqdn} (certbot, served by nginx)\n");
-					Q_WebServer_Acme::logTo($certDir, $fqdn, 'done: certbot issued the certificate and nginx serves it');
-					@unlink($markerPath);
-				} elseif ($result['success']) {
-					fwrite(STDERR, "  [ACME] ✓ Branch cert ready for {$fqdn}\n");
-					self::registerDomainCert($fqdn, $result['cert'], $result['key']);
-					@unlink($markerPath);
-					// Start TLS if it wasn't running yet
-					if (!self::$tlsSocket && is_file($result['cert']) && is_file($result['key'])) {
-						Q_WebServer_Certs::init($fqdn);
-						self::$httpsPort = $httpsPort ?: 443;
-						self::startTls($host, self::$httpsPort);
-					}
-				} else {
-					fwrite(STDERR, "  [ACME] ✗ Branch cert failed for {$fqdn}: {$result['error']}\n");
-					Q_WebServer_Acme::logTo($certDir, $fqdn, 'failed: ' . $result['error']);
-					if (!empty($result['hint'])) {
-						fwrite(STDERR, "  [ACME]   what to do: " . str_replace("\n", "\n  [ACME]   ", $result['hint']) . "\n");
-					}
-					// A name Let's Encrypt can never issue for (.test, an IP, ...) is not worth retrying
-					if (!empty($result['permanent'])) {
-						@unlink($markerPath);
-						return;
-					}
-					// Retry up to 5 times, then give up
-					$contents = file_get_contents($markerPath);
-					$lines = explode("\n", $contents);
-					$retries = isset($lines[2]) ? (int) $lines[2] + 1 : 1;
-					if ($retries >= 5) {
-						fwrite(STDERR, "  [ACME] Giving up on {$fqdn} after 5 attempts\n");
-						Q_WebServer_Acme::logTo($certDir, $fqdn, 'giving up after 5 attempts; request it again from the Branches tab once the cause is fixed');
-						@unlink($markerPath);
-					} else {
-						file_put_contents($markerPath, $fqdn . "\n" . gmdate('Y-m-d\TH:i:s\Z') . "\n" . $retries);
-					}
-				}
-				}, $viaCertbot ? 'certbot' : 'acme', $certbotOptions
-			);
-		}
-	}
-
 	private static $httpsPort = 0;
 	static $clients = array();
 	static $clientWatchers = array();
@@ -6818,6 +4910,8 @@ init();
 	private static $lastStatus = 200;
 	private static $lastBody = '';
 	private static $lastBytes = 0;
+	/** The parsed request currently being handled; used by injectAgentComment(). */
+	private static $lastParsed = array();
 
 	// ── Response state (internal — not Q_Response, to avoid Platform collision) ──
 
@@ -6923,10 +5017,6 @@ init();
 		self::$_responseHeaders = array();
 		self::$_responseCode = 200;
 		@header_remove();
-		// Reset branch state so the next request starts clean
-		if (class_exists('Q_WebServer_Branch', false)) {
-			Q_WebServer_Branch::reset();
-		}
 	}
 	/** @internal pid => start_time for request timeout enforcement */
 	static $workerPids = array();
@@ -7011,8 +5101,8 @@ init();
 	// ── Static file response cache ──────────────────────
 	// Caches full response bytes (headers+body) keyed by fsPath.
 	// Invalidated on mtime change. Saves stat/read/header-build per request.
-	public static $fileCache = array();     // fsPath => [mtime, size, etag, responses => [connType => bytes]]
-	public static $fileCacheSize = 0;       // total bytes in cache
+	private static $fileCache = array();     // fsPath => [mtime, size, etag, responses => [connType => bytes]]
+	private static $fileCacheSize = 0;       // total bytes in cache
 	private static $fileCacheMaxSize = 67108864; // 64MB default, configurable
 	private static $fileCacheMaxFile = 1048576;  // don't cache files > 1MB
 	private static $fileCacheCheckInterval = 1;  // seconds between mtime checks
@@ -7481,267 +5571,6 @@ init();
 			),
 		);
 
-		// Branch collaboration API paths
-		$spec['paths']['/api/branch/list'] = array('post' => array(
-			'summary' => 'List branches for an app host',
-			'operationId' => 'branch_list',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost'),
-					'properties' => array(
-						'appHost' => array('type' => 'string', 'description' => 'App hostname'),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'List of branches with names, dates, subdomains'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/create'] = array('post' => array(
-			'summary' => 'Create a new copy-on-write branch',
-			'operationId' => 'branch_create',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost', 'branchName'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'subdomain' => array('type' => 'string'),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'New branch record'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/files'] = array('post' => array(
-			'summary' => 'List files in a branch or trunk directory',
-			'operationId' => 'file_list',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'path' => array('type' => 'string', 'description' => 'Directory path (omit for root)'),
-						'recursive' => array('type' => 'boolean'),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'File listing with paths, sizes, types'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/read'] = array('post' => array(
-			'summary' => 'Read a single file from a branch or trunk',
-			'operationId' => 'file_read',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost', 'path'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'path' => array('type' => 'string'),
-						'encoding' => array('type' => 'string', 'enum' => array('utf8', 'base64')),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'File content with metadata'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/export'] = array('post' => array(
-			'summary' => 'Export branch or trunk as an archive with credentials scrubbed',
-			'operationId' => 'branch_export',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost'),
-					'properties' => array(
-						'appHost' => array('type' => 'string', 'description' => 'App hostname'),
-						'branchName' => array('type' => 'string', 'description' => 'Branch name (omit for trunk)'),
-						'format' => array('type' => 'string', 'enum' => array('tar.gz', 'zip')),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'Export result with download URL and manifest'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/push'] = array('post' => array(
-			'summary' => 'Push file changes to a branch',
-			'operationId' => 'branch_push',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost', 'branchName', 'files'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'files' => array('type' => 'array', 'items' => array(
-							'type' => 'object',
-							'required' => array('path', 'content'),
-							'properties' => array(
-								'path' => array('type' => 'string'),
-								'content' => array('type' => 'string', 'description' => 'Base64-encoded content'),
-								'encoding' => array('type' => 'string', 'enum' => array('base64', 'utf8')),
-							),
-						)),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'Push result with accepted/rejected lists'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/patch'] = array('post' => array(
-			'summary' => 'Apply a unified diff (patch) to a branch',
-			'operationId' => 'branch_patch',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost', 'branchName', 'patch'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'patch' => array('type' => 'string', 'description' => 'Unified diff content'),
-						'commitMessage' => array('type' => 'string', 'description' => 'If provided and VCS available, creates a commit'),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'Patch result with applied/rejected hunks'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['paths']['/api/branch/request-merge'] = array('post' => array(
-			'summary' => 'Request a branch be merged back to trunk',
-			'operationId' => 'branch_request_merge',
-			'tags' => array('Branches'),
-			'requestBody' => array('required' => true, 'content' => array(
-				'application/json' => array('schema' => array(
-					'type' => 'object',
-					'required' => array('appHost', 'branchName'),
-					'properties' => array(
-						'appHost' => array('type' => 'string'),
-						'branchName' => array('type' => 'string'),
-						'title' => array('type' => 'string'),
-						'description' => array('type' => 'string'),
-					),
-				)),
-			)),
-			'responses' => array(
-				'200' => array('description' => 'Merge request ID and status'),
-			),
-			'security' => array(array('bearerAuth' => array())),
-		));
-		$spec['tags'][] = array('name' => 'Branches', 'description' => 'Branch collaboration API for AI agents and REST consumers');
-
-		// Panel API endpoints — config, users, branches, auth
-		require_once __DIR__ . '/WebServer/Panel.php';
-		$panelEndpoints = Q_WebServer_Panel::panelApiEndpoints();
-		$panelTags = array();
-		foreach ($panelEndpoints as $ep) {
-			$tag = $ep['tag'];
-			$panelTags[$tag] = true;
-			$properties = array();
-			$required = array();
-			foreach ($ep['params'] as $name => $p) {
-				$prop = array('description' => $p['description'] ?? '');
-				if (isset($p['type'])) $prop['type'] = $p['type'];
-				$properties[$name] = $prop;
-				if (!empty($p['required'])) $required[] = $name;
-			}
-			$schema = array('type' => 'object');
-			if ($properties) $schema['properties'] = $properties;
-			if ($required) $schema['required'] = $required;
-
-			$operation = array(
-				'summary' => $ep['summary'],
-				'operationId' => $ep['id'],
-				'tags' => array($tag),
-			);
-			if ($ep['description']) {
-				$operation['description'] = $ep['description'];
-			}
-			$httpMethod = strtolower($ep['method']);
-			if ($httpMethod === 'post') {
-				if (!empty($ep['bodyType']) && $ep['bodyType'] === 'binary') {
-					// Binary body — params go as query string, body is raw
-					$operation['requestBody'] = array(
-						'required' => true,
-						'content' => array(
-							'application/zip' => array('schema' => array(
-								'type' => 'string', 'format' => 'binary',
-								'description' => 'ZIP bundle with files, .patch, .vcdiff, and .DELETE entries',
-							)),
-							'application/octet-stream' => array('schema' => array(
-								'type' => 'string', 'format' => 'binary',
-								'description' => 'Single file content',
-							)),
-						),
-					);
-					// Render params as query parameters
-					if ($properties) {
-						$operation['parameters'] = array();
-						foreach ($ep['params'] as $pName => $p) {
-							$param = array(
-								'name' => $pName,
-								'in' => 'query',
-								'schema' => array('type' => $p['type'] ?? 'string'),
-								'description' => $p['description'] ?? '',
-							);
-							if (!empty($p['required'])) $param['required'] = true;
-							$operation['parameters'][] = $param;
-						}
-					}
-				} elseif ($properties) {
-					$operation['requestBody'] = array(
-						'content' => array('application/json' => array('schema' => $schema)),
-					);
-				}
-			}
-			$operation['responses'] = array(
-				'200' => array('description' => 'Success'),
-				'401' => array('description' => 'Authentication required'),
-			);
-			if (empty($ep['noAuth'])) {
-				$operation['security'] = array(array('bearerAuth' => array()));
-			}
-			$spec['paths'][$ep['path']] = array($httpMethod => $operation);
-		}
-		foreach (array_keys($panelTags) as $tag) {
-			$spec['tags'][] = array('name' => $tag, 'description' => 'Server control panel — ' . strtolower(str_replace('Panel ', '', $tag)) . ' management');
-		}
-
-		// Add securitySchemes for bearer auth
-		$spec['components'] = array(
-			'securitySchemes' => array(
-				'bearerAuth' => array(
-					'type' => 'http',
-					'scheme' => 'bearer',
-					'description' => 'Session token from /Q/api/auth/login or long-lived API token from /Q/api/auth/token',
-				),
-			),
-		);
-
 		// Add app-defined routes from handlers/ directory, parsed from PHPDoc
 		$handlersDir = (defined('APP_DIR') ? APP_DIR : dirname(self::$rootDir)) . DS . 'handlers';
 		if (is_dir($handlersDir)) {
@@ -7809,6 +5638,13 @@ init();
 	 * MCP (Model Context Protocol) server manifest.
 	 * Allows AI tools (Claude, etc.) to discover and call this server's APIs.
 	 */
+	/** /llms.txt: a plain-text description of this host for an agent's context window. */
+	static function serveLlmsTxt($parsed)
+	{
+		require_once __DIR__ . '/WebServer/Discovery.php';
+		return Q_WebServer_Discovery::llmsTxt($parsed);
+	}
+
 	static function wellKnownMCP($parsed)
 	{
 		$host = $parsed['headers']['host'] ?? 'localhost';
@@ -7822,59 +5658,61 @@ init();
 			'description' => 'Check server health and uptime',
 			'inputSchema' => array('type' => 'object', 'properties' => new \stdClass()),
 		);
-		// Branch collaboration tools
 		$tools[] = array(
-			'name' => 'branch_export',
-			'description' => 'Export a branch or trunk as an archive with credentials scrubbed',
-			'inputSchema' => array('type' => 'object', 'required' => array('appHost'),
+			'name' => 'event',
+			'description' => 'Dispatch a Q::event() on this server',
+			'inputSchema' => array(
+				'type' => 'object',
+				'required' => array('event'),
 				'properties' => array(
-					'appHost' => array('type' => 'string', 'description' => 'App hostname'),
-					'branchName' => array('type' => 'string', 'description' => 'Branch name (omit for trunk)'),
-					'format' => array('type' => 'string', 'enum' => array('tar.gz', 'zip')),
-				)),
-		);
-		$tools[] = array(
-			'name' => 'branch_push',
-			'description' => 'Push file changes to a branch',
-			'inputSchema' => array('type' => 'object', 'required' => array('appHost', 'branchName', 'files'),
-				'properties' => array(
-					'appHost' => array('type' => 'string'),
-					'branchName' => array('type' => 'string'),
-					'files' => array('type' => 'array', 'items' => array('type' => 'object',
-						'required' => array('path', 'content'),
-						'properties' => array(
-							'path' => array('type' => 'string'),
-							'content' => array('type' => 'string'),
-							'encoding' => array('type' => 'string', 'enum' => array('base64', 'utf8')),
-						))),
-				)),
-		);
-		$tools[] = array(
-			'name' => 'branch_patch',
-			'description' => 'Apply a unified diff (patch) to a branch',
-			'inputSchema' => array('type' => 'object', 'required' => array('appHost', 'branchName', 'patch'),
-				'properties' => array(
-					'appHost' => array('type' => 'string'),
-					'branchName' => array('type' => 'string'),
-					'patch' => array('type' => 'string', 'description' => 'Unified diff content'),
-					'commitMessage' => array('type' => 'string'),
-				)),
-		);
-		$tools[] = array(
-			'name' => 'branch_request_merge',
-			'description' => 'Request a branch be merged back to trunk',
-			'inputSchema' => array('type' => 'object', 'required' => array('appHost', 'branchName'),
-				'properties' => array(
-					'appHost' => array('type' => 'string'),
-					'branchName' => array('type' => 'string'),
-					'title' => array('type' => 'string'),
-					'description' => array('type' => 'string'),
-				)),
+					'event' => array('type' => 'string', 'description' => 'Event name (e.g. Users/login)'),
+					'params' => array('type' => 'object', 'description' => 'Event parameters'),
+				),
+			),
 		);
 
-		// Delegate to MCP::discoverTools() — single source of truth for tool discovery
-		require_once __DIR__ . '/WebServer/MCP.php';
-		$tools = Q_WebServer_MCP::discoverTools($parsed);
+		// Add handler-based tools with PHPDoc metadata
+		$handlersDir = (defined('APP_DIR') ? APP_DIR : dirname(self::$rootDir)) . DS . 'handlers';
+		if (is_dir($handlersDir)) {
+			$hiddenPatterns = Q_Config::get('Q', 'api', 'discover', 'hidden', array());
+			$it = new RecursiveIteratorIterator(
+				new RecursiveDirectoryIterator($handlersDir, RecursiveDirectoryIterator::SKIP_DOTS)
+			);
+			foreach ($it as $file) {
+				if ($file->getExtension() !== 'php') continue;
+				$rel = str_replace(DS, '/', substr($file->getPathname(), strlen($handlersDir) + 1));
+				$eventName = str_replace('.php', '', $rel);
+				$doc = self::parseHandlerDoc($file->getPathname());
+
+				// Skip private/internal handlers
+				if (!empty($doc['private'])) continue;
+				if (self::isHandlerHidden($eventName, $hiddenPatterns)) continue;
+
+				$properties = array();
+				$required = array();
+				foreach ($doc['params'] as $p) {
+					$prop = array('description' => $p['description']);
+					if ($p['type']) $prop['type'] = self::phpTypeToJsonSchema($p['type']);
+					$properties[$p['name']] = $prop;
+					if (!$p['optional']) $required[] = $p['name'];
+				}
+
+				$schema = array('type' => 'object');
+				if ($properties) $schema['properties'] = $properties;
+				if ($required) $schema['required'] = $required;
+
+				$description = $doc['summary'] ?: "Dispatch event: $eventName";
+				if ($doc['description']) {
+					$description .= ' — ' . $doc['description'];
+				}
+
+				$tools[] = array(
+					'name' => str_replace('/', '_', $eventName),
+					'description' => $description,
+					'inputSchema' => $schema,
+				);
+			}
+		}
 
 		$manifest = array(
 			'schema_version' => '2025-01-01',
@@ -7897,253 +5735,6 @@ init();
 			'body' => json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
 			'headers' => array('Content-Type' => 'application/json',
 				'Access-Control-Allow-Origin' => '*'));
-	}
-
-	/**
-	 * OpenAI plugin manifest for custom GPT actions.
-	 * Allows ChatGPT custom GPTs to discover and call this server's APIs.
-	 */
-	static function wellKnownAIPlugin($parsed)
-	{
-		$host = $parsed['headers']['host'] ?? 'localhost';
-		$appName = Q_Config::get('Q', 'app', $host);
-
-		$manifest = array(
-			'schema_version' => 'v1',
-			'name_for_human' => ($appName ?: 'Qbix Server') . ' on ' . $host,
-			'name_for_model' => str_replace(array('.', '-'), '_', $host),
-			'description_for_human' => 'Edit and manage this website through AI-powered tools.',
-			'description_for_model' => 'Qbix Server instance at ' . $host . '. '
-				. 'Provides branch-based collaboration: list and create branches, '
-				. 'browse and read files, push changes, apply diffs, and request merges. '
-				. 'Branches are copy-on-write overlays of the trunk (production). '
-				. 'Always create or select a branch before making changes. '
-				. 'Also provides a panel API for site configuration (get/set config keys, '
-				. 'manage users and roles, manage branch subdomains and access controls). '
-				. 'Use panel_login or a long-lived API token to authenticate panel calls.',
-			'auth' => array(
-				'type' => 'service_http',
-				'authorization_type' => 'bearer',
-				'verification_tokens' => array(
-					'openai' => Q_Config::get('Q', 'mcp', 'openai', 'verificationToken', ''),
-				),
-			),
-			'api' => array(
-				'type' => 'openapi',
-				'url' => 'https://' . $host . '/.well-known/openapi.json',
-			),
-			'logo_url' => 'https://' . $host . '/favicon.ico',
-			'contact_email' => Q_Config::get('Q', 'mcp', 'contactEmail', 'admin@' . $host),
-			'legal_info_url' => 'https://' . $host . '/terms',
-		);
-
-		return array('status' => 200,
-			'body' => json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
-			'headers' => array('Content-Type' => 'application/json',
-				'Access-Control-Allow-Origin' => '*'));
-	}
-
-	/**
-	 * Serve /llms.txt — a plaintext file describing this server for LLM agents.
-	 * See https://llmstxt.org for the emerging convention.
-	 */
-	static function serveLlmsTxt($parsed)
-	{
-		$host = $parsed['headers']['host'] ?? 'localhost';
-		$appName = Q_Config::get('Q', 'app', $host);
-
-		$lines = array();
-		$lines[] = '# ' . ($appName ?: 'Qbix Server') . ' on ' . $host;
-		$lines[] = '';
-		$lines[] = '> This site is powered by Qbix Server and exposes an MCP (Model Context Protocol) endpoint for AI assistants to read and edit its content through branches.';
-		$lines[] = '';
-		require_once __DIR__ . '/WebServer/Discovery.php';
-		foreach (Q_WebServer_Discovery::branchLines($parsed) as $bl) $lines[] = $bl;
-		$lines[] = '## Connect';
-		$lines[] = '';
-		$lines[] = 'MCP endpoint: https://' . $host . '/mcp';
-		$lines[] = 'Transport: Streamable HTTP (JSON-RPC 2.0 over POST)';
-		$lines[] = 'Protocol version: 2025-03-26';
-		$lines[] = 'Authentication: Bearer token in Authorization header';
-		$lines[] = '';
-		require_once __DIR__ . '/WebServer/Discovery.php';
-		foreach (Q_WebServer_Discovery::llmsLines($parsed) as $dl) $lines[] = $dl;
-		$lines[] = '## Available Tools';
-		$lines[] = '';
-		$lines[] = '- **branch_list**: List all branches for an app';
-		$lines[] = '- **branch_create**: Create a new copy-on-write branch';
-		$lines[] = '- **file_list**: Browse files in a branch or trunk';
-		$lines[] = '- **file_read**: Read a single file (UTF-8 or base64)';
-		$lines[] = '- **branch_export**: Export a branch as a tar.gz or zip archive';
-		$lines[] = '- **branch_push**: Push individual file changes to a branch';
-		$lines[] = '- **branch_patch**: Apply a unified diff to a branch (with optional VCS commit)';
-		$lines[] = '- **branch_request_merge**: Request a branch be merged back to trunk';
-		$lines[] = '- **health**: Check server health and uptime';
-		$lines[] = '';
-		$lines[] = '## Panel API Tools';
-		$lines[] = '';
-		$lines[] = 'The server control panel is also accessible via API, enabling AI assistants to help users configure their sites:';
-		$lines[] = '';
-		$lines[] = '### Authentication';
-		$lines[] = '- **panel_login**: Authenticate with username/password, get a bearer token';
-		$lines[] = '- **panel_token_create**: Create a long-lived API token for integrations';
-		$lines[] = '- **panel_auth_me**: Get current user info and role';
-		$lines[] = '';
-		$lines[] = '### Configuration';
-		$lines[] = '- **panel_config_get**: Get all server config values';
-		$lines[] = '- **panel_config_update**: Set a config value (validates type and role)';
-		$lines[] = '- **panel_config_delete**: Revert a config override to default';
-		$lines[] = '- **panel_config_schema**: Get full config schema with types, levels, descriptions';
-		$lines[] = '';
-		$lines[] = '### User Management';
-		$lines[] = '- **panel_users_list**: List panel users with roles';
-		$lines[] = '- **panel_users_add**: Create a new user (role hierarchy enforced)';
-		$lines[] = '- **panel_users_update**: Change role, scope, or password';
-		$lines[] = '';
-		$lines[] = '### Branch Management';
-		$lines[] = '- **panel_branches_list**: List branches with subdomains and TLS status';
-		$lines[] = '- **panel_branches_create**: Create a branch with subdomain';
-		$lines[] = '- **panel_branches_delete**: Remove a branch';
-		$lines[] = '- **panel_branches_subdomain**: Get or set a branch\'s subdomain';
-		$lines[] = '- **panel_branches_access**: Per-user branch and file permissions';
-		$lines[] = '- **panel_branches_lockdown**: Default file permission tier and deny paths';
-		$lines[] = '';
-		$lines[] = '## SafeScript';
-		$lines[] = '';
-		$lines[] = 'SafeScript is a safe computational subset of JavaScript (github.com/SafeScript/safescript).';
-		$lines[] = 'It runs in three environments: server-side (compiled to PHP), WebSocket rooms (compiled to PHP), and browser (DOM membrane).';
-		$lines[] = 'No eval, no prototype access, no globals — only declared capabilities are injected.';
-		$lines[] = '';
-		$lines[] = '### Environments';
-		$lines[] = '';
-		$lines[] = '**@env server** — HTTP handlers compiled to PHP. Capabilities: `request`, `respond`, `config`, `log`, `now`, `timestamp`.';
-		$lines[] = '';
-		$lines[] = '**@env room** — WebSocket room handlers compiled to PHP. Capabilities: `room` (broadcast/reply/send/delay/cancel), `store` (1MB ephemeral KV), `metrics`, `persist` (loopback HTTP).';
-		$lines[] = '';
-		$lines[] = '**@env browser** — Client-side tools with DOM membrane. The server auto-injects the SafeScript runtime into HTML pages.';
-		$lines[] = 'Capabilities: `document` (SafeDocument), `window` (SafeWindow), `Q` (SafeQ), `$` (Safe jQuery), `setTimeout`/`setInterval`, `console`.';
-		$lines[] = 'DOM access is confined to the tool\'s root element via SafeHandle wrappers:';
-		$lines[] = '- `element.style.color = "red"` → SafeStyle validates the value (blocks url(), expression())';
-		$lines[] = '- `element.classList.add("x")` → SafeClassList with ownership check';
-		$lines[] = '- `element.innerHTML = html` → sanitized (strips script, iframe, object tags)';
-		$lines[] = '- `element.querySelector(".item")` → scoped to owned subtree only';
-		$lines[] = '- Event listeners are type-allowlisted (click, input, change, etc.)';
-		$lines[] = '';
-		$lines[] = '### Q.js Client Framework';
-		$lines[] = '';
-		$lines[] = 'Q.js (github.com/Qbix/Q.js, served at /Q/Q.js) provides the tool system:';
-		$lines[] = '';
-		$lines[] = '- `Q.Tool.define(name, {init, methods}, defaultOptions)` — define a reusable component';
-		$lines[] = '- Inside a tool: `this.element` (SafeHandle), `this.state` (read/write), `this.$()` (scoped jQuery)';
-		$lines[] = '- `Q.Tool.define.components = true` → every tool auto-registers as a Web Component';
-		$lines[] = '  - `Q.Tool.define("my/counter", ...)` registers `<my-counter>` as a Custom Element';
-		$lines[] = '  - Attributes map to options: `<my-counter initial-count="5">` → `{initialCount: 5}`';
-		$lines[] = '  - `connectedCallback` → `Q.activate`, `disconnectedCallback` → cleanup';
-		$lines[] = '- `Q.Template.render(name, fields)` — Handlebars templates';
-		$lines[] = '- `Q.activate(element)` — activate tools in a subtree';
-		$lines[] = '';
-		$lines[] = '### Creating a Browser Tool';
-		$lines[] = '';
-		$lines[] = '1. Push a `.safe` file with `@env browser` and `Q.Tool.define()`:';
-		$lines[] = '';
-		$lines[] = '```javascript';
-		$lines[] = '/**';
-		$lines[] = ' * @safescript 1.2';
-		$lines[] = ' * @env browser';
-		$lines[] = ' * @uses el: SafeHTMLElement';
-		$lines[] = ' * @uses Q: SafeQ';
-		$lines[] = ' */';
-		$lines[] = 'Q.Tool.define("my/counter", {';
-		$lines[] = '  init: function() {';
-		$lines[] = '    var count = this.state.count || 0;';
-		$lines[] = '    this.element.innerHTML = \'<button>Count: \' + count + \'</button>\';';
-		$lines[] = '    var self = this;';
-		$lines[] = '    this.element.querySelector("button").addEventListener("click", function() {';
-		$lines[] = '      count = count + 1;';
-		$lines[] = '      self.state.count = count;';
-		$lines[] = '      self.element.querySelector("button").textContent = "Count: " + count;';
-		$lines[] = '    });';
-		$lines[] = '  }';
-		$lines[] = '}, { count: 0 });';
-		$lines[] = '```';
-		$lines[] = '';
-		$lines[] = '2. Push an HTML page that uses it:';
-		$lines[] = '';
-		$lines[] = '```html';
-		$lines[] = '<!DOCTYPE html>';
-		$lines[] = '<html><head><title>My App</title></head>';
-		$lines[] = '<body>';
-		$lines[] = '  <my-counter initial-count="5"></my-counter>';
-		$lines[] = '  <script src="/tools/counter.safe"></script>';
-		$lines[] = '</body></html>';
-		$lines[] = '```';
-		$lines[] = '';
-		$lines[] = 'The server auto-injects `safescript.js` and `Q.SafeScript.js` before `</head>`.';
-		$lines[] = '';
-		$lines[] = '### Room Handler Example';
-		$lines[] = '';
-		$lines[] = 'Configure: `Q.webserver.sockets.rooms.{"game/$id": {"safe": "handlers/game/room.safe", "tick": 1000}}`';
-		$lines[] = '';
-		$lines[] = '```javascript';
-		$lines[] = '/**';
-		$lines[] = ' * @safescript 1.2';
-		$lines[] = ' * @env room';
-		$lines[] = ' * @needs room: Object';
-		$lines[] = ' * @needs store: Object';
-		$lines[] = ' */';
-		$lines[] = 'if (room.event === "answer") {';
-		$lines[] = '  var scores = store.get("scores") || {};';
-		$lines[] = '  scores[room.socketId] = (scores[room.socketId] || 0) + 1;';
-		$lines[] = '  store.set("scores", scores);';
-		$lines[] = '  room.broadcast({type: "score", scores: scores});';
-		$lines[] = '}';
-		$lines[] = '```';
-		$lines[] = '';
-		$lines[] = '### File Permission Tiers';
-		$lines[] = '- **none** / **styles** (.css) / **markup** (.html, .htm) / **script** (.js, .safe, etc.) / **code** (all except .php) / **server** (.php, never via file browser)';
-		$lines[] = '- Call `my_permissions` to check your tier; call `safescript_capabilities` for the full capability vocabulary';
-		$lines[] = '';
-		$lines[] = '### Safedir (Persistent Storage)';
-		$lines[] = 'Server-side `.safe` files at code tier can read/write `safedir/` in the branch directory. This is the only folder SafeScript file I/O can touch — no configs, no trunk files, no other branches. Even an owner\'s `.safe` handler cannot modify app configuration through file I/O. Use `safedir/` for caching, state persistence, temporary data, and inter-request storage.';
-		$lines[] = '';
-		$lines[] = '### Qbix Platform Integration';
-		$lines[] = 'When this server runs a Qbix app, additional capabilities are injected into SafeScript scope by trusted platform plugins. The Users plugin provides `Users_loggedInUserId()`, `Users_fetch()`, `Users_roles()`. The Streams plugin provides `streams.fetch()`, `streams.post()`, `streams.related()` etc. These enforce Qbix access control — SafeScript code cannot bypass read/write levels. Call `safescript_capabilities` to see which capabilities are available on this server.';
-		$lines[] = '';
-		$lines[] = '## Detailed Documentation';
-		$lines[] = '';
-		$lines[] = 'Fetch these for full API references when writing `.safe` files:';
-		$lines[] = '- **SafeScript language**: https://' . $host . '/Q/docs/safescript.md — what\'s allowed, what\'s blocked, auto-async model, execution guards';
-		$lines[] = '- **Q.js tool system**: https://' . $host . '/Q/docs/q-tools.md — Q.Tool.define, Web Components, Q.Template, Q.Event, Q.Method';
-		$lines[] = '- **DOM membrane**: https://' . $host . '/Q/docs/dom-membrane.md — SafeHandle methods, SafeStyle properties, SafeDocument, SafeQ, ownership model, event bridge, safedir';
-		$lines[] = '';
-		$lines[] = '## Workflow';
-		$lines[] = '';
-		$lines[] = '### Code Editing';
-		$lines[] = '1. Connect to /mcp and send `initialize`';
-		$lines[] = '2. Call `branch_list` to see existing branches, or `branch_create` to make a new one';
-		$lines[] = '3. Use `file_list` and `file_read` to explore the codebase';
-		$lines[] = '4. Make changes with `branch_push` (individual files) or `branch_patch` (unified diffs)';
-		$lines[] = '5. Call `branch_request_merge` when ready to merge to production';
-		$lines[] = '';
-		$lines[] = '### Site Configuration';
-		$lines[] = '1. Authenticate with `panel_login` or use a pre-created API token';
-		$lines[] = '2. Call `panel_config_schema` to discover available settings';
-		$lines[] = '3. Use `panel_config_get` to see current values';
-		$lines[] = '4. Apply changes with `panel_config_update`';
-		$lines[] = '';
-		$lines[] = '## Discovery';
-		$lines[] = '';
-		$lines[] = '- MCP manifest: https://' . $host . '/.well-known/mcp.json';
-		$lines[] = '- OpenAPI spec: https://' . $host . '/.well-known/openapi.json';
-		$lines[] = '- OpenAI plugin: https://' . $host . '/.well-known/ai-plugin.json';
-		$lines[] = '';
-		$lines[] = '## REST API';
-		$lines[] = '';
-		$lines[] = 'Branch tools are available at /api/branch/{action} via POST with JSON body.';
-		$lines[] = 'Panel tools are available at /Q/api/{route} via POST with JSON body and Bearer token.';
-		$lines[] = '';
-
-		return implode("\n", $lines);
 	}
 
 	/**
@@ -8450,25 +6041,74 @@ init();
 	static function statusText($code)
 	{
 		static $reasons = array(
-			100=>'Continue', 101=>'Switching Protocols',
-			200=>'OK', 201=>'Created', 202=>'Accepted', 204=>'No Content', 206=>'Partial Content',
-			301=>'Moved Permanently', 302=>'Found', 303=>'See Other', 304=>'Not Modified',
-			307=>'Temporary Redirect', 308=>'Permanent Redirect',
-			400=>'Bad Request', 401=>'Unauthorized', 402=>'Payment Required', 403=>'Forbidden',
-			404=>'Not Found', 405=>'Method Not Allowed', 406=>'Not Acceptable',
-			408=>'Request Timeout', 409=>'Conflict', 410=>'Gone', 411=>'Length Required',
-			412=>'Precondition Failed', 413=>'Payload Too Large', 414=>'URI Too Long',
-			415=>'Unsupported Media Type', 416=>'Range Not Satisfiable',
-			422=>'Unprocessable Entity', 423=>'Locked', 428=>'Precondition Required',
-			429=>'Too Many Requests', 431=>'Request Header Fields Too Large',
-			451=>'Unavailable For Legal Reasons',
-			500=>'Internal Server Error', 501=>'Not Implemented', 502=>'Bad Gateway',
-			503=>'Service Unavailable', 504=>'Gateway Timeout',
+			200=>'OK', 201=>'Created', 204=>'No Content',
+			301=>'Moved Permanently', 302=>'Found', 304=>'Not Modified',
+			400=>'Bad Request', 401=>'Unauthorized', 403=>'Forbidden',
+			404=>'Not Found', 405=>'Method Not Allowed',
+			413=>'Payload Too Large', 429=>'Too Many Requests',
+			500=>'Internal Server Error', 502=>'Bad Gateway',
+			503=>'Service Unavailable',
 		);
-		$code = (int) $code;
-		if (isset($reasons[$code])) return $reasons[$code];
-		// Unknown codes get their class's generic phrase, never "OK" for an error.
-		$c = intdiv($code, 100);
-		return array(1=>'Informational', 2=>'Success', 3=>'Redirection', 4=>'Client Error', 5=>'Server Error')[$c] ?? 'Unknown';
+		return $reasons[$code] ?? 'OK';
 	}
+	/**
+	 * The config files merged into Q_Config at startup and on reload.
+	 *
+	 * The panel writes its settings (domains served, apps, cache) to
+	 * Q_WebServer_Panel::panelConfigPath(), which is under APP_DIR or the data
+	 * directory and is NOT necessarily "local/panel.json" relative to the
+	 * working directory the server was started from. Loading only the relative
+	 * path meant a domain set up in the panel worked until the server was
+	 * restarted, and then fell back to the welcome page. Both are included here,
+	 * de-duplicated by real path.
+	 *
+	 * @method configFileList
+	 * @static
+	 * @private
+	 * @return {array} Paths of the existing files, in merge order
+	 */
+	private static function configFileList()
+	{
+		$candidates = array('local/app.json', 'local/panel.json', 'config/app.json');
+		if (class_exists('Q_WebServer_Panel', true)
+			&& method_exists('Q_WebServer_Panel', 'panelConfigPath')
+		) {
+			try {
+				$candidates[] = Q_WebServer_Panel::panelConfigPath();
+			} catch (Exception $e) {
+			}
+		}
+		$out = array();
+		$seen = array();
+		foreach ($candidates as $c) {
+			if (!is_string($c) || $c === '' || !is_file($c)) continue;
+			$real = realpath($c) ?: $c;
+			if (isset($seen[$real])) continue;
+			$seen[$real] = true;
+			$out[] = $c;
+		}
+		return $out;
+	}
+
+	/**
+	 * Move a flat "domains" key (as the panel writes it) to Q.webserver.domains.
+	 * @method normalizePanelConfig
+	 * @static
+	 * @private
+	 * @param {array} $data
+	 */
+	private static function normalizePanelConfig(&$data)
+	{
+        unset($data['passwordHash'],$data['sessions'],$data['_rateSalt'],$data['_loginAttempts']);
+		if (!empty($data['domains']) && is_array($data['domains'])) {
+			if (!isset($data['Q']) || !is_array($data['Q'])) $data['Q'] = array();
+			if (!isset($data['Q']['webserver']) || !is_array($data['Q']['webserver'])) $data['Q']['webserver'] = array();
+			if (!isset($data['Q']['webserver']['domains'])) $data['Q']['webserver']['domains'] = array();
+			foreach ($data['domains'] as $name => $conf) {
+				$data['Q']['webserver']['domains'][$name] = $conf;
+			}
+			unset($data['domains']);
+		}
+	}
+
 }
