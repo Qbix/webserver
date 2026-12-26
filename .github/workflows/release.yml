@@ -191,22 +191,12 @@ jobs:
         if: runner.os != 'Windows'
         env:
           SPC_SKIP_DOCTOR_CHECK_ITEMS: "pkg-config,musl-wrapper"
-          PKG_CONFIG: pkg-config
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # spc v2.8.6 ignores SPC_SKIP_DOCTOR_CHECK_ITEMS for its own
-          # pkg-config lookup. Force it onto every PATH spc might search.
-          PKG_REAL="$(command -v pkg-config 2>/dev/null || command -v pkgconf 2>/dev/null || true)"
-          if [ -z "$PKG_REAL" ]; then
-            echo "::warning::pkg-config not found, installing..."
-            sudo apt-get install -y -qq pkg-config 2>/dev/null || brew install pkg-config 2>/dev/null || true
-            PKG_REAL="$(command -v pkg-config 2>/dev/null || true)"
-          fi
-          if [ -n "$PKG_REAL" ]; then
-            echo "pkg-config found at: $PKG_REAL"
-            ln -sf "$PKG_REAL" ./pkg-config 2>/dev/null || true
-            export PATH="$(pwd):/usr/local/bin:/usr/bin:/opt/homebrew/bin:$PATH"
-            export PKG_CONFIG="$PKG_REAL"
-          fi
+          # spc v2.8.6 has its own pkg-config check that ignores
+          # SPC_SKIP_DOCTOR_CHECK_ITEMS and the shell PATH. Run doctor
+          # --auto-fix in the same step so its fixes persist to the build.
+          ./spc doctor --auto-fix 2>&1 || true
           ./spc build "${{ matrix.extensions }}" --build-cli --build-micro --with-libs=libjpeg,libwebp,freetype
 
       - name: Build static PHP CLI + phpmicro (Windows)

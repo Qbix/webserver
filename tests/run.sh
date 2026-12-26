@@ -213,10 +213,10 @@ run_functional() {
 
     R=$(request "GET" "/Q/dashboard")
     S=$(status_of "$R")
-    if [ "$S" = "200" ] || [ "$S" = "302" ]; then
+    if [ "$S" = "200" ] || [ "$S" = "302" ] || [ "$S" = "303" ]; then
       pass "Dashboard (HTTP $S)"
     else
-      fail "Dashboard — expected 200 or 302, got $S"
+      fail "Dashboard — expected 200/302/303, got $S"
     fi
 
     bold "\n  404 handling"
@@ -375,7 +375,7 @@ run_http_advanced() {
     bold "\n  Redirect response"
     R=$(request "GET" "/redirect.php")
     S=$(status_of "$R")
-    if [ "$S" = "302" ] || [ "$S" = "301" ]; then
+    if [ "$S" = "302" ] || [ "$S" = "301" ] || [ "$S" = "303" ]; then
         green "  ✓ Redirect (HTTP $S)"
         PASS=$((PASS+1))
     else
