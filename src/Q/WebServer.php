@@ -1548,7 +1548,11 @@ class Q_WebServer
 			'Content-Type' => $ct,
 			'ETag' => '"' . dechex($mtime) . '-' . dechex($size) . '"',
 			'Last-Modified' => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
-			'Cache-Control' => 'public, max-age=0, must-revalidate'
+			'Cache-Control' => 'public, max-age=0, must-revalidate',
+			'X-Content-Type-Options' => 'nosniff',
+			'X-Frame-Options' => 'SAMEORIGIN',
+			'Referrer-Policy' => 'strict-origin-when-cross-origin',
+			'Permissions-Policy' => 'camera=(), microphone=(), geolocation=()',
 		);
 		if ($method === 'HEAD') {
 			$body = '';
@@ -2972,7 +2976,9 @@ WORKER;
 			. "Content-Type: $contentType\r\n"
 			. "ETag: $etag\r\n"
 			. "Last-Modified: " . gmdate('D, d M Y H:i:s', $mtime) . " GMT\r\n"
-			. "Cache-Control: public, max-age=0, must-revalidate\r\n";
+			. "Cache-Control: public, max-age=0, must-revalidate\r\n"
+			. "X-Content-Type-Options: nosniff\r\n"
+			. "Referrer-Policy: strict-origin-when-cross-origin\r\n";
 
 		// ── Large file fork ──
 		// Files over 1MB are served by a forked child process so the parent's
@@ -4328,6 +4334,19 @@ HTML;
         if (!in_array($conn,array('close','keep-alive'),true)) $conn='close';
         $type=str_replace(array("\r","\n","\0"),'',(string)$type);
 		unset($extra['Connection']);
+		// Default security headers — can be overridden via $extra
+		$defaults = array(
+			'X-Content-Type-Options' => 'nosniff',
+			'X-Frame-Options' => 'SAMEORIGIN',
+			'Referrer-Policy' => 'strict-origin-when-cross-origin',
+			'Permissions-Policy' => 'camera=(), microphone=(), geolocation=()',
+		);
+		if (!empty(self::$lastParsed['_isTls']) || !empty(self::$lastParsed['https'])) {
+			$defaults['Strict-Transport-Security'] = 'max-age=63072000; includeSubDomains';
+		}
+		foreach ($defaults as $hk => $hv) {
+			if (!isset($extra[$hk])) $extra[$hk] = $hv;
+		}
 		$out = "HTTP/1.1 $status " . ($reasons[$status] ?? 'OK')
 			. "\r\nServer: $serverTag"
 			. "\r\nContent-Type: $type\r\nContent-Length: " . strlen($body)

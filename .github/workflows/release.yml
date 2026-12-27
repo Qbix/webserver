@@ -65,19 +65,21 @@ jobs:
           brew install cmake autoconf automake libtool pkg-config bison re2c
 
       # ── Download spc binary ──────────────────────────────
+      # Pinned to 2.8.5 — nightly v2.8.6 broke pkg-config detection.
       - name: Download spc (Unix)
         if: runner.os != 'Windows'
         run: |
-          SPC_URL="https://dl.static-php.dev/static-php-cli/spc-bin/nightly/spc-${{ matrix.spc_os }}-${{ matrix.spc_arch }}"
-          echo "Downloading: $SPC_URL"
+          SPC_VER="2.8.5"
+          SPC_URL="https://github.com/crazywhalecc/static-php-cli/releases/download/${SPC_VER}/spc-${{ matrix.spc_os }}-${{ matrix.spc_arch }}"
+          echo "Downloading spc ${SPC_VER}: $SPC_URL"
           for i in 1 2 3; do
             curl -fSL --retry 3 --retry-delay 5 "$SPC_URL" -o spc && break
             echo "Attempt $i failed, retrying in 10s..."
             sleep 10
           done
           if [ ! -f spc ]; then
-            echo "Self-hosted download failed, trying GitHub release..."
-            curl -fSL "https://github.com/crazywhalecc/static-php-cli/releases/latest/download/spc-${{ matrix.spc_os }}-${{ matrix.spc_arch }}" -o spc
+            echo "Tagged download failed, trying nightly..."
+            curl -fSL "https://dl.static-php.dev/static-php-cli/spc-bin/nightly/spc-${{ matrix.spc_os }}-${{ matrix.spc_arch }}" -o spc
           fi
           chmod +x spc
           ./spc --version
@@ -191,12 +193,7 @@ jobs:
         if: runner.os != 'Windows'
         env:
           SPC_SKIP_DOCTOR_CHECK_ITEMS: "pkg-config,musl-wrapper"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # spc v2.8.6 has its own pkg-config check that ignores
-          # SPC_SKIP_DOCTOR_CHECK_ITEMS and the shell PATH. Run doctor
-          # --auto-fix in the same step so its fixes persist to the build.
-          ./spc doctor --auto-fix 2>&1 || true
           ./spc build "${{ matrix.extensions }}" --build-cli --build-micro --with-libs=libjpeg,libwebp,freetype
 
       - name: Build static PHP CLI + phpmicro (Windows)
