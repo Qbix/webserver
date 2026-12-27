@@ -2887,7 +2887,7 @@ WORKER;
 	{
 		$ext = strtolower(pathinfo($fsPath, PATHINFO_EXTENSION));
 		if (!in_array($ext, self::$allowedExtensions)) {
-			self::sendResponse($client, 403, self::renderErrorPage(403, $path), 'text/html; charset=utf-8');
+			self::sendResponse($client, 403, self::renderErrorPage(403, basename($fsPath)), 'text/html; charset=utf-8');
 			return;
 		}
 
@@ -5052,6 +5052,7 @@ init();
 
 	static $allowedExtensions = array(
 		'html','htm','txt','md','json','xml','yaml','yml','csv','tsv','log',
+		'handlebars','mustache', // client-side templates, fetched by Q.Template
 		'css','js','mjs','map','wasm',
 		'png','gif','webp','jpg','jpeg','svg','bmp','ico','avif',
 		'woff','woff2','ttf','otf',
