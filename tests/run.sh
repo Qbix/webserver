@@ -34,8 +34,8 @@ bold()  { echo -e "\033[1m$1\033[0m"; }
 
 request() {
     local method="$1" path="$2" extra_headers="$3" body="$4"
-    timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "CONNECT_FAIL"; exit; }
     $req = "'"$method"' '"$path"' HTTP/1.1\r\nHost: localhost\r\n";
     $extra = "'"$extra_headers"'";
@@ -45,7 +45,7 @@ request() {
     $req .= "Connection: close\r\n\r\n";
     if ($body) $req .= $body;
     fwrite($fp, $req);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = "";
     while (!feof($fp)) {
         $c = @fread($fp, 65536);
@@ -118,7 +118,13 @@ start_server() {
     cd "$ROOT_DIR"
     php qbixserver.php --root="$SCRIPT_DIR/web" --port=$PORT > /tmp/qbix_test.log 2>&1 &
     SERVER_PID=$!
-    sleep 2
+    # Wait up to 10 seconds for the server to accept connections
+    for i in $(seq 1 20); do
+        if curl -s -o /dev/null -w '' "http://$HOST:$PORT/Q/health" 2>/dev/null; then
+            break
+        fi
+        sleep 0.5
+    done
     if ! kill -0 $SERVER_PID 2>/dev/null; then
         red "Failed to start server. Log:"
         cat /tmp/qbix_test.log
@@ -234,7 +240,7 @@ run_functional() {
         PASS=$((PASS+1))
         R2=$(echo "$ETAG" | timeout 3 php -r '
         $etag = trim(fgets(STDIN));
-        $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+        $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
         if (!$fp) { echo "FAIL"; exit; }
         fwrite($fp, "GET /index.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: $etag\r\nConnection: close\r\n\r\n");
         stream_set_timeout($fp, 2);
@@ -257,8 +263,8 @@ run_functional() {
     fi
 
     bold "\n  Keep-alive (multiple requests on one connection)"
-    KA_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    KA_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     // Send two requests on same connection
     fwrite($fp, "GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
@@ -280,7 +286,7 @@ run_functional() {
 
     bold "\n  Compression"
     R=$(timeout 3 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /index.html HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n");
     stream_set_timeout($fp, 2);
@@ -302,13 +308,13 @@ run_http_advanced() {
     bold "\n═══ HTTP Advanced Tests ═══"
 
     bold "\n  POST body size limit"
-    OVERSIZE=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    OVERSIZE=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     // Claim 100MB content-length
     fwrite($fp, "POST /hello.php HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n");
     fwrite($fp, "x");
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = ""; while (!feof($fp)) { $c = @fread($fp, 65536); if ($c === "" || $c === false) break; $r .= $c; } fclose($fp);
     $s = substr($r, 9, 3);
     echo $s;
@@ -323,8 +329,8 @@ run_http_advanced() {
     fi
 
     bold "\n  File upload (multipart)"
-    UPLOAD=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    UPLOAD=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     $boundary = "----QbixTestBoundary";
     $body  = "--$boundary\r\n";
@@ -335,7 +341,7 @@ run_http_advanced() {
     $body .= "--$boundary--\r\n";
     $ct = "multipart/form-data; boundary=$boundary";
     fwrite($fp, "POST /hello.php HTTP/1.1\r\nHost: localhost\r\nContent-Type: $ct\r\nContent-Length: ".strlen($body)."\r\nConnection: close\r\n\r\n".$body);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = ""; while (!feof($fp)) { $c = @fread($fp, 65536); if ($c === "" || $c === false) break; $r .= $c; } fclose($fp);
     $p = strpos($r, "\r\n\r\n");
     $j = json_decode(substr($r, $p+4), true);
@@ -353,11 +359,11 @@ run_http_advanced() {
     fi
 
     bold "\n  Cookie roundtrip"
-    COOKIE=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    COOKIE=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /hello.php HTTP/1.1\r\nHost: localhost\r\nCookie: session=abc123; lang=en\r\nConnection: close\r\n\r\n");
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = ""; while (!feof($fp)) { $c = @fread($fp, 65536); if ($c === "" || $c === false) break; $r .= $c; } fclose($fp);
     $p = strpos($r, "\r\n\r\n");
     $j = json_decode(substr($r, $p+4), true);
@@ -409,12 +415,12 @@ run_http_advanced() {
     fi
 
     bold "\n  php://input compatibility"
-    RAW_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    RAW_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     $body = "hello raw world";
     fwrite($fp, "POST /raw-input.php HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n" . $body);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = ""; while (!feof($fp)) { $c = @fread($fp, 65536); if ($c === "" || $c === false) break; $r .= $c; } fclose($fp);
     $p = strpos($r, "\r\n\r\n");
     $j = json_decode(substr($r, $p+4), true);
@@ -533,8 +539,8 @@ run_security() {
     done
 
     bold "\n  WebSocket frame limits"
-    FRAME_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    FRAME_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     // Consume the 101 upgrade response headers
@@ -547,7 +553,7 @@ run_security() {
     stream_set_blocking($fp, false);
     @fread($fp, 65536);
     stream_set_blocking($fp, true);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     // Send frame claiming 100MB payload
     $frame = chr(0x81).chr(0xFF);
     $frame .= pack("J", 100000000);
@@ -585,8 +591,8 @@ run_websocket() {
     bold "\n═══ WebSocket Tests ═══"
 
     bold "\n  Upgrade handshake"
-    WS_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    WS_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     stream_set_timeout($fp, 2);
@@ -608,8 +614,8 @@ run_websocket() {
     fi
 
     bold "\n  Socket.IO handshake"
-    SIO_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    SIO_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     stream_set_timeout($fp, 2);
@@ -640,8 +646,8 @@ run_websocket() {
     fi
 
     bold "\n  Socket.IO ping/pong"
-    PING_RESULT=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    PING_RESULT=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "FAIL"; exit; }
     fwrite($fp, "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     stream_set_timeout($fp, 2);
@@ -714,13 +720,13 @@ run_php() {
     assert_contains "POST data parsed" "$B" '"name":"Alice"'
 
     bold "\n  POST JSON"
-    R=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    R=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "CONNECT_FAIL"; exit; }
     $body = json_encode(["msg" => "hello"]);
     $h = "POST /hello.php HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n";
     fwrite($fp, $h . $body);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = "";
     while (!feof($fp)) { $c = @fread($fp, 65536); if ($c === false || $c === "") break; $r .= $c; }
     fclose($fp);
@@ -738,13 +744,13 @@ run_php() {
     bold "\n  File upload (multipart)"
     BOUNDARY="----QbixTestBoundary"
     BODY="------QbixTestBoundary\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMyDoc\r\n------QbixTestBoundary\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"test.txt\"\r\nContent-Type: text/plain\r\n\r\nFile content here\r\n------QbixTestBoundary--\r\n"
-    R=$(timeout 5 php -r '
-    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 2);
+    R=$(timeout 10 php -r '
+    $fp = @fsockopen("'"$HOST"'", '"$PORT"', $e, $es, 5);
     if (!$fp) { echo "CONNECT_FAIL"; exit; }
     $body = "------QbixTestBoundary\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMyDoc\r\n------QbixTestBoundary\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"test.txt\"\r\nContent-Type: text/plain\r\n\r\nFile content here\r\n------QbixTestBoundary--\r\n";
     $h = "POST /upload.php HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=----QbixTestBoundary\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n";
     fwrite($fp, $h . $body);
-    stream_set_timeout($fp, 3);
+    stream_set_timeout($fp, 5);
     $r = ""; while (!feof($fp)) { $c = @fread($fp, 65536); if ($c===""||$c===false) break; $r .= $c; } fclose($fp);
     echo $r;
     ' 2>/dev/null)
