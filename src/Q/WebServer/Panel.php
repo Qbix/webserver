@@ -429,6 +429,14 @@ HTML;
 				return self::apiQbixPluginInstall($parsed);
 			case 'qbix/plugins/schema':
 				return self::apiQbixPluginSchema($parsed);
+			case 'qbix/db/provision':
+				return self::apiQbixDbProvision($parsed);
+			case 'qbix/db/status':
+				return self::apiQbixDbStatus($parsed);
+			case 'qbix/manifest/verify':
+				return self::apiQbixManifestVerify($parsed);
+			case 'qbix/manifest/install':
+				return self::apiQbixManifestInstall($parsed);
 			// ── Mobile Build ──────────────
 			case 'mobile/toolchains':
 				return self::apiMobileToolchains();
@@ -2503,6 +2511,150 @@ HTML;
 		];
 	}
 
+
+	// ── Qbix DB Provisioning ────────────────────────────
+
+	static function apiQbixDbProvision($parsed)
+	{
+		$body = json_decode($parsed['body'] ?? '{}', true);
+		$appDir = $body['appDir'] ?? null;
+		if (!$appDir) {
+			$rootDir = Q_WebServer::$rootDir;
+			foreach (array(
+				dirname(rtrim($rootDir, '/')) . '/config/app.json',
+				$rootDir . '../config/app.json',
+			) as $p) {
+				if (is_file($p)) { $appDir = dirname(dirname($p)); break; }
+			}
+		}
+		if (!$appDir || !is_dir($appDir)) {
+			return array('status' => 404, 'error' => 'No Qbix app directory found');
+		}
+		require_once __DIR__ . '/DbProvisioner.php';
+		return Q_WebServer_DbProvisioner::ensureDbConfig($appDir);
+	}
+
+	static function apiQbixDbStatus($parsed)
+	{
+		$body = json_decode($parsed['body'] ?? '{}', true);
+		$appDir = $body['appDir'] ?? null;
+		if (!$appDir) {
+			$rootDir = Q_WebServer::$rootDir;
+			foreach (array(
+				dirname(rtrim($rootDir, '/')) . '/config/app.json',
+				$rootDir . '../config/app.json',
+			) as $p) {
+				if (is_file($p)) { $appDir = dirname(dirname($p)); break; }
+			}
+		}
+		if (!$appDir || !is_dir($appDir)) {
+			return array('status' => 404, 'error' => 'No Qbix app directory found');
+		}
+		require_once __DIR__ . '/DbProvisioner.php';
+		return Q_WebServer_DbProvisioner::status($appDir);
+	}
+
+	// ── Signed Manifest Verification ────────────────────
+
+	static function apiQbixManifestVerify($parsed)
+	{
+		$body = json_decode($parsed['body'] ?? '{}', true);
+		$manifest = $body['manifest'] ?? null;
+		$manifestUrl = $body['manifestUrl'] ?? null;
+		if ($manifestUrl && !$manifest) {
+			$ctx = stream_context_create(array(
+				'http' => array('timeout' => 10, 'user_agent' => 'QbixServer'),
+				'ssl' => array('verify_peer' => true),
+			));
+			$raw = @file_get_contents($manifestUrl, false, $ctx);
+			if (!$raw) return array('status' => 400, 'error' => 'Could not fetch manifest from URL');
+			$manifest = json_decode($raw, true);
+			if (!$manifest) return array('status' => 400, 'error' => 'Invalid JSON in manifest');
+		}
+		if (!$manifest) return array('status' => 400, 'error' => 'Provide manifest object or manifestUrl');
+		foreach (array('name', 'version', 'url', 'sha256') as $field) {
+			if (empty($manifest[$field])) return array('status' => 400, 'error' => "Missing required field: $field");
+		}
+		$signatures = $manifest['signatures'] ?? array();
+		$minSigs = $manifest['minSignatures'] ?? 1;
+		$validSigs = array(); $invalidSigs = array();
+		foreach ($signatures as $sig) {
+			$signer = $sig['signer'] ?? 'unknown';
+			$sigData = base64_decode($sig['sig'] ?? '', true);
+			$pubkey = $sig['pubkey'] ?? null;
+			if (!$sigData || !$pubkey) { $invalidSigs[] = array('signer' => $signer, 'reason' => 'missing sig or pubkey'); continue; }
+			$payload = $manifest['sha256'] . '|' . $manifest['name'] . '|' . $manifest['version'] . '|' . $manifest['url'];
+			$pubkeyPem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(is_string($pubkey) ? $pubkey : base64_encode($pubkey), 64, "\n") . "-----END PUBLIC KEY-----";
+			$pkRes = openssl_pkey_get_public($pubkeyPem);
+			if (!$pkRes) { $invalidSigs[] = array('signer' => $signer, 'reason' => 'invalid public key'); continue; }
+			$ok = openssl_verify($payload, $sigData, $pkRes, OPENSSL_ALGO_SHA256);
+			if ($ok === 1) { $validSigs[] = array('signer' => $signer, 'verified' => true); }
+			else { $invalidSigs[] = array('signer' => $signer, 'reason' => 'signature verification failed'); }
+		}
+		return array(
+			'name' => $manifest['name'], 'version' => $manifest['version'],
+			'url' => $manifest['url'], 'sha256' => $manifest['sha256'],
+			'validSignatures' => count($validSigs), 'invalidSignatures' => count($invalidSigs),
+			'minSignatures' => $minSigs, 'meetsThreshold' => count($validSigs) >= $minSigs,
+			'signers' => $validSigs, 'invalid' => $invalidSigs,
+			'ocp' => $manifest['ocp'] ?? null,
+		);
+	}
+
+	static function apiQbixManifestInstall($parsed)
+	{
+		$body = json_decode($parsed['body'] ?? '{}', true);
+		$verifyResult = self::apiQbixManifestVerify($parsed);
+		if (!empty($verifyResult['status']) && $verifyResult['status'] >= 400) return $verifyResult;
+		if (!$verifyResult['meetsThreshold']) {
+			return array('status' => 403, 'error' => 'Manifest does not meet signature threshold', 'verification' => $verifyResult);
+		}
+		$manifest = $body['manifest'] ?? null;
+		if (!$manifest && !empty($body['manifestUrl'])) {
+			$manifest = json_decode(@file_get_contents($body['manifestUrl'], false, stream_context_create(array(
+				'http' => array('timeout' => 10), 'ssl' => array('verify_peer' => true),
+			))), true);
+		}
+		$tmpFile = tempnam(sys_get_temp_dir(), 'qbix_manifest_');
+		$zipData = @file_get_contents($manifest['url'], false, stream_context_create(array(
+			'http' => array('timeout' => 60, 'user_agent' => 'QbixServer'),
+			'ssl' => array('verify_peer' => true),
+		)));
+		if (!$zipData) { @unlink($tmpFile); return array('status' => 502, 'error' => 'Failed to download zip'); }
+		file_put_contents($tmpFile, $zipData);
+		$actualHash = hash_file('sha256', $tmpFile);
+		if (strtolower($actualHash) !== strtolower($manifest['sha256'])) {
+			@unlink($tmpFile); return array('status' => 400, 'error' => 'SHA-256 mismatch', 'expected' => $manifest['sha256'], 'actual' => $actualHash);
+		}
+		$rootDir = Q_WebServer::$rootDir;
+		$pluginsDir = null;
+		foreach (array(dirname(rtrim($rootDir, '/')) . '/platform/plugins', dirname(rtrim($rootDir, '/')) . '/platform/platform/plugins') as $pd) {
+			if (is_dir($pd)) { $pluginsDir = $pd; break; }
+		}
+		if (!$pluginsDir) { @unlink($tmpFile); return array('status' => 404, 'error' => 'No plugins directory found'); }
+		$targetDir = $pluginsDir . '/' . $manifest['name'];
+		if (!is_dir($targetDir)) @mkdir($targetDir, 0755, true);
+		$zip = new \ZipArchive();
+		if ($zip->open($tmpFile) !== true) { @unlink($tmpFile); return array('status' => 500, 'error' => 'Failed to open zip'); }
+		$topDir = null;
+		for ($i = 0; $i < min($zip->numFiles, 3); $i++) {
+			$name = $zip->getNameIndex($i);
+			if (strpos($name, '/') !== false) { $topDir = explode('/', $name)[0]; break; }
+		}
+		for ($i = 0; $i < $zip->numFiles; $i++) {
+			$name = $zip->getNameIndex($i); $relPath = $name;
+			if ($topDir && strpos($name, $topDir . '/') === 0) $relPath = substr($name, strlen($topDir) + 1);
+			if ($relPath === '' || substr($relPath, -1) === '/') continue;
+			$destPath = $targetDir . '/' . $relPath;
+			$destDir = dirname($destPath);
+			if (!is_dir($destDir)) @mkdir($destDir, 0755, true);
+			$content = $zip->getFromIndex($i);
+			if ($content !== false) file_put_contents($destPath, $content);
+		}
+		$zip->close(); @unlink($tmpFile);
+		return array('installed' => true, 'name' => $manifest['name'], 'version' => $manifest['version'],
+			'dir' => $targetDir, 'sha256Verified' => true, 'signaturesVerified' => $verifyResult['validSignatures']);
+	}
 
 	// ── Frameworks API ───────────────────────────────────
 
@@ -5747,7 +5899,7 @@ function renderAppList(el) {
       : (a.url ? '<span>'+a.url+'</span>' : (a.configured ? '<span title="Its local/ folder exists, made by the app\'s own configure script">configured</span>' : '<span style="color:var(--yel)" title="No local/ folder yet: run the app\'s configure script (open the app, Actions, Configure). This is separate from serving it on a domain.">not configured</span>')));
     var iconUrl = '/Q/api/apps/icon?app=' + encodeURIComponent(a.dirName);
     return ''
-    + '<div class="app-row" onclick="showAppDetail(\''+a.dirName+'\')">'
+    + '<div class="app-row" data-dirname="'+escAttr(a.dirName)+'" data-host="'+escAttr((a.domains&&a.domains[0])||'')+'" onclick="showAppDetail(\''+a.dirName+'\')">'
     + '<img class="app-icon" src="'+iconUrl+'" alt="" onerror="this.style.display=\'none\'">'
     + '<span class="dot '+(isServing?'on':(a.configured?'on':'off'))+'"></span>'
     + '<div class="app-info">'
@@ -5770,6 +5922,10 @@ function fmtBytes(b) {
 async function showAppDetail(dirName) {
   var a = _appsData.find(function(x){return x.dirName===dirName});
   if (!a) return;
+  // Mark selected app-row for Files nav and installer links
+  document.querySelectorAll('.app-row.selected').forEach(function(el){el.classList.remove('selected')});
+  var row = document.querySelector('.app-row[data-dirname="'+dirName+'"]');
+  if (row) row.classList.add('selected');
   var el = document.getElementById('apps-list');
   var isServing = a.serving;
   var iconUrl = '/Q/api/apps/icon?app=' + encodeURIComponent(a.dirName);
@@ -5790,6 +5946,7 @@ async function showAppDetail(dirName) {
     + '</div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">'
     + (a.isQbixApp && a.hasScripts && !a.configured ? '<button class="btn btn-grn btn-sm" title="Runs the app\'s own configure script, which creates its local/ folder. Separate from serving it on a domain." onclick="configureApp(\''+escHtml(a.dirName)+'\',\''+escHtml(a.name)+'\')">Configure</button>' : '')
+    + (a.isQbixApp ? '<button class="btn btn-ghost btn-sm" onclick="showTab(\'plugins\')">⚙️ Installer</button>' : '')
     + '<button class="btn btn-ghost btn-sm" onclick="openFolder(\''+a.dir.replace(/\\/g,'\\\\').replace(/'/g,"\\'")+'\',\'folder\')">\uD83D\uDCC2 Open Folder</button>'
     + '<button class="btn btn-ghost btn-sm" onclick="openFolder(\''+a.dir.replace(/\\/g,'\\\\').replace(/'/g,"\\'")+'\',\'vscode\')">VS Code</button>'
     + '</div>'
@@ -6442,9 +6599,27 @@ async function loadPlugins() {
     topHtml += '<div class="card" style="margin-bottom:12px;color:var(--dim)">No Qbix app detected. Point --app or --root at a Qbix app directory.</div>';
   }
   
+  // DB status
+  topHtml += '<div class="card" style="margin-bottom:12px">';
+  topHtml += '<div style="font-size:12px;margin-bottom:6px;color:var(--dim)">Database</div>';
+  topHtml += '<div id="qbix-db-status" style="font-size:12px;color:var(--dim)">Checking...</div>';
+  topHtml += '</div>';
+  loadDbStatus();
+
+  // Signed manifest install
+  topHtml += '<div class="card" style="margin-bottom:12px">';
+  topHtml += '<div style="font-size:12px;margin-bottom:6px;color:var(--dim)">Install plugin from signed manifest</div>';
+  topHtml += '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">';
+  topHtml += '<input id="qbix-manifest-url" type="text" placeholder="https://registry.qbix.com/manifests/PluginName.json" style="flex:1;min-width:200px;padding:5px 8px;font-size:12px;background:var(--card);border:1px solid var(--brd);color:var(--fg);border-radius:4px">';
+  topHtml += '<button class="btn btn-ghost" style="font-size:11px;padding:5px 12px" onclick="verifyManifest()">Verify</button>';
+  topHtml += '<button class="btn btn-primary" style="font-size:11px;padding:5px 12px" onclick="installFromManifest()">Install</button>';
+  topHtml += '</div>';
+  topHtml += '<div id="qbix-manifest-result" style="display:none;margin-top:8px;font-size:11px;padding:8px;border-radius:6px"></div>';
+  topHtml += '</div>';
+
   // Download from URL
   topHtml += '<div class="card" style="margin-bottom:12px">';
-  topHtml += '<div style="font-size:12px;margin-bottom:6px;color:var(--dim)">Download plugin from GitHub or URL</div>';
+  topHtml += '<div style="font-size:12px;margin-bottom:6px;color:var(--dim)">Clone plugin from GitHub</div>';
   topHtml += '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">';
   topHtml += '<input id="qbix-dl-url" type="text" placeholder="https://github.com/Qbix/PluginName" style="flex:1;min-width:200px;padding:5px 8px;font-size:12px;background:var(--card);border:1px solid var(--brd);color:var(--fg);border-radius:4px">';
   topHtml += '<input id="qbix-dl-name" type="text" placeholder="PluginName (optional)" style="width:140px;padding:5px 8px;font-size:12px;background:var(--card);border:1px solid var(--brd);color:var(--fg);border-radius:4px">';
@@ -6535,6 +6710,71 @@ async function loadPlugins() {
       + '<pre id="plugin-scripts-' + p.name + '" style="display:none;margin-top:4px;font-size:10px;max-height:120px;overflow:auto"></pre>'
       + '</div>';
   }).join('');
+}
+
+async function loadDbStatus() {
+  var el = document.getElementById('qbix-db-status');
+  if (!el) return;
+  try {
+    var r = await api('qbix/db/status');
+    if (!r.configured) {
+      el.innerHTML = '<span style="color:var(--yel)">No database configured</span>'
+        + ' <button class="btn btn-primary" style="font-size:10px;padding:2px 8px;margin-left:6px" onclick="provisionDb()">Auto-provision SQLite</button>';
+    } else {
+      var dbList = Object.keys(r.connections).map(function(name) {
+        var info = r.databases[name] || {};
+        var sizeStr = info.size ? ' (' + (info.size / 1024).toFixed(1) + ' KB)' : '';
+        return '<span style="color:var(--grn)">' + name + '</span>: ' + (r.type === 'sqlite' ? 'SQLite' + sizeStr : r.type);
+      }).join(', ');
+      el.innerHTML = dbList;
+    }
+  } catch (e) {
+    el.innerHTML = '<span style="color:var(--dim)">Could not check DB status</span>';
+  }
+}
+async function provisionDb() {
+  var el = document.getElementById('qbix-db-status');
+  el.innerHTML = '<span style="color:var(--dim)">Provisioning SQLite databases...</span>';
+  try {
+    var r = await api('qbix/db/provision');
+    if (r.provisioned) {
+      el.innerHTML = '<span style="color:var(--grn)">SQLite databases provisioned</span>';
+      setTimeout(loadPlugins, 500);
+    } else {
+      el.innerHTML = '<span style="color:var(--dim)">' + (r.reason || 'Already configured') + '</span>';
+    }
+  } catch (e) { el.innerHTML = '<span style="color:var(--red)">' + e.message + '</span>'; }
+}
+async function verifyManifest() {
+  var url = document.getElementById('qbix-manifest-url').value.trim();
+  var out = document.getElementById('qbix-manifest-result');
+  if (!url) { out.style.display='block'; out.style.background='rgba(234,179,8,.1)'; out.textContent='Enter a manifest URL'; return; }
+  out.style.display='block'; out.style.background='var(--card)'; out.textContent='Verifying...';
+  try {
+    var r = await api('qbix/manifest/verify', { manifestUrl: url });
+    if (r.error) { out.style.background='rgba(239,68,68,.1)'; out.innerHTML='<span style="color:var(--red)">' + escHtml(r.error) + '</span>'; return; }
+    var html = '<strong>' + escHtml(r.name) + '</strong> v' + escHtml(r.version) + '<br>'
+      + 'SHA-256: <code style="font-size:10px">' + escHtml(r.sha256.substr(0,16)) + '...</code><br>'
+      + 'Signatures: <span style="color:' + (r.meetsThreshold ? 'var(--grn)' : 'var(--red)') + '">'
+      + r.validSignatures + '/' + r.minSignatures + (r.meetsThreshold ? ' \u2713' : ' \u2717') + '</span>';
+    if (r.ocp) html += '<br>OCP: <a href="' + escHtml(r.ocp.claimUri || '') + '" target="_blank" style="color:var(--ac)">' + escHtml(r.ocp.claimType || 'claim') + '</a>';
+    out.style.background = r.meetsThreshold ? 'rgba(34,197,94,.1)' : 'rgba(239,68,68,.1)';
+    out.innerHTML = html;
+  } catch (e) { out.style.background='rgba(239,68,68,.1)'; out.innerHTML='<span style="color:var(--red)">' + escHtml(e.message) + '</span>'; }
+}
+async function installFromManifest() {
+  var url = document.getElementById('qbix-manifest-url').value.trim();
+  var out = document.getElementById('qbix-manifest-result');
+  if (!url) { out.style.display='block'; out.style.background='rgba(234,179,8,.1)'; out.textContent='Enter a manifest URL'; return; }
+  out.style.display='block'; out.style.background='var(--card)'; out.textContent='Verifying and installing...';
+  try {
+    var r = await api('qbix/manifest/install', { manifestUrl: url });
+    if (r.error) { out.style.background='rgba(239,68,68,.1)'; out.innerHTML='<span style="color:var(--red)">' + escHtml(r.error) + '</span>'; return; }
+    out.style.background = 'rgba(34,197,94,.1)';
+    out.innerHTML = '<span style="color:var(--grn)">Installed ' + escHtml(r.name) + ' v' + escHtml(r.version) + '</span>'
+      + '<br>SHA-256 verified, ' + r.signaturesVerified + ' signature(s) verified';
+    setTimeout(loadPlugins, 500);
+  } catch (e) { out.style.background='rgba(239,68,68,.1)'; out.innerHTML='<span style="color:var(--red)">' + escHtml(e.message) + '</span>'; }
 }
 
 async function downloadPlugin() {
